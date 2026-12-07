@@ -1,0 +1,476 @@
+{
+  "name": "Simbionte - Baseline Recovery (Blind Mode Nudges)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "baseline-skipped",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "name": "Webhook Baseline Skipped",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [
+        200,
+        300
+      ],
+      "webhookId": "baseline-recovery-webhook",
+      "notesInFlow": true,
+      "notes": "Recibe evento skip desde Django al pulsar Omitir por ahora"
+    },
+    {
+      "parameters": {
+        "language": "javaScript",
+        "jsCode": "const crypto = require(\"crypto\");\n\nconst EVENT_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;\n\nreturn (async () => {\nconst item = $input.first();\nconst headers = item.json.headers || {};\nconst body = item.json.body || {};\n\nconst secret = String($env.N8N_WEBHOOK_HMAC_SECRET || \"\").trim();\nconst timestampHeader = headers[\"x-simbionte-timestamp\"] || headers[\"X-Simbionte-Timestamp\"];\nconst signatureHeader = headers[\"x-simbionte-signature\"] || headers[\"X-Simbionte-Signature\"];\nconst incomingEventId = String(headers[\"x-simbionte-event-id\"] || headers[\"X-Simbionte-Event-Id\"] || body.event_id || \"\").trim();\n\nlet isValid = false;\nlet failureReason = \"\";\n\nif (!secret) {\n  failureReason = \"MISSING_ENV_SECRET\";\n} else if (!timestampHeader || !signatureHeader || !incomingEventId) {\n  failureReason = \"MISSING_SECURITY_HEADERS\";\n} else if (!EVENT_ID_RE.test(incomingEventId)) {\n  failureReason = \"INVALID_EVENT_ID_FORMAT\";\n} else {\n  const reqTime = parseInt(String(timestampHeader), 10);\n  const now = Math.floor(Date.now() / 1000);\n\n  if (isNaN(reqTime) || Math.abs(now - reqTime) > 300) {\n    failureReason = \"TIMESTAMP_OUT_OF_BOUNDS\";\n  } else {\n    let bodyStr = null;\n    if (item.binary?.data) {\n      if (typeof this?.helpers?.getBinaryDataBuffer === \"function\") {\n        const buf = await this.helpers.getBinaryDataBuffer(0, \"data\");\n        bodyStr = buf.toString(\"utf8\");\n      } else if (item.binary.data.data) {\n        bodyStr = Buffer.from(item.binary.data.data, \"base64\").toString(\"utf8\");\n      }\n    } else if (typeof item.json.rawBody === \"string\") {\n      bodyStr = item.json.rawBody;\n    } else {\n      bodyStr = JSON.stringify(body);\n    }\n    const payloadToSign = `${timestampHeader}.${bodyStr}`;\n\n    const expectedHmac = crypto\n      .createHmac(\"sha256\", secret)\n      .update(payloadToSign, \"utf8\")\n      .digest(\"hex\");\n\n    const expectedSigWithPrefix = `sha256=${expectedHmac}`;\n    const providedSig = String(signatureHeader).trim().toLowerCase();\n\n    try {\n      const sigToCompare = providedSig.startsWith(\"sha256=\")\n        ? providedSig\n        : `sha256=${providedSig}`;\n\n      const bufExpected = Buffer.from(expectedSigWithPrefix, \"utf8\");\n      const bufProvided = Buffer.from(sigToCompare, \"utf8\");\n\n      if (bufExpected.length === bufProvided.length && crypto.timingSafeEqual(bufExpected, bufProvided)) {\n        const staticData = $getWorkflowStaticData(\"global\");\n        if (!staticData.seenEvents || typeof staticData.seenEvents !== \"object\") {\n          staticData.seenEvents = {};\n        }\n        for (const [k, seenTs] of Object.entries(staticData.seenEvents)) {\n          if (typeof seenTs !== \"number\" || now - seenTs > 360) {\n            delete staticData.seenEvents[k];\n          }\n        }\n        const keys = Object.keys(staticData.seenEvents);\n        if (keys.length >= 2000) {\n          for (const oldKey of keys.slice(0, keys.length - 1500)) {\n            delete staticData.seenEvents[oldKey];\n          }\n        }\n        if (Object.prototype.hasOwnProperty.call(staticData.seenEvents, incomingEventId)) {\n          failureReason = \"REPLAY_DETECTED\";\n        } else {\n          staticData.seenEvents[incomingEventId] = now;\n          isValid = true;\n        }\n      } else {\n        failureReason = \"SIGNATURE_MISMATCH\";\n      }\n    } catch (err) {\n      failureReason = \"HMAC_VERIFICATION_ERROR: \" + err.message;\n    }\n  }\n}\n\nreturn [\n  {\n    json: {\n      ...item.json,\n      event_id: incomingEventId,\n      valid: isValid,\n      failure_reason: failureReason\n    }\n  }\n];\n})();"
+      },
+      "name": "Verify HMAC Signature",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        420,
+        300
+      ],
+      "notesInFlow": true,
+      "notes": "Verifica HMAC-SHA256, X-Simbionte-Event-Id anti-replay (TTL 360s) y timestamp <= 300s con timingSafeEqual"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{$json.valid}}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "name": "Is Signature Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        640,
+        300
+      ],
+      "notesInFlow": true,
+      "notes": "Detiene ejecución si la firma HMAC, anti-replay o ventana temporal fallan"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ error: \"invalid_signature_or_replay\", reason: $json.failure_reason }) }}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "name": "Respond Unauthorized 401",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        860,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: \"accepted\", event_id: $json.event_id }) }}",
+        "options": {
+          "responseCode": 202
+        }
+      },
+      "name": "Respond Accepted 202",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        860,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "keepOnlySet": true,
+        "values": {
+          "string": [
+            {
+              "name": "restaurant_id",
+              "value": "={{$json.body.restaurant_id}}"
+            },
+            {
+              "name": "restaurant_name",
+              "value": "={{$json.body.restaurant_name}}"
+            },
+            {
+              "name": "owner_first_name",
+              "value": "={{$json.body.owner_first_name}}"
+            },
+            {
+              "name": "whatsapp",
+              "value": "={{$json.body.whatsapp}}"
+            },
+            {
+              "name": "advisor_invite_url",
+              "value": "={{$json.body.advisor_invite_url}}"
+            },
+            {
+              "name": "baseline_url",
+              "value": "={{$json.body.baseline_url}}"
+            },
+            {
+              "name": "skipped_at",
+              "value": "={{$json.body.skipped_at}}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "Parse & Store State",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 1,
+      "position": [
+        860,
+        300
+      ],
+      "notesInFlow": true,
+      "notes": "Minimizacion PII (owner_first_name) y URL sin tokens expuestos en transito"
+    },
+    {
+      "parameters": {
+        "amount": 2,
+        "unit": "hours"
+      },
+      "name": "Wait 2 Hours",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1,
+      "position": [
+        1080,
+        300
+      ],
+      "notesInFlow": true,
+      "notes": "Pausa de 2 horas para no interrumpir el servicio activo del hostelero"
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{$env.SIMBIONTE_BACKEND_URL}}/api/v1/finance/baseline/recovery-status/?restaurant_id={{$node[\"Parse & Store State\"].json.restaurant_id}}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Internal-Service-Token",
+              "value": "={{$env.N8N_INTERNAL_API_TOKEN}}"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "Check Status 2h (Django)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        1300,
+        300
+      ],
+      "notesInFlow": true,
+      "notes": "Consulta M2M con X-Internal-Service-Token si completo baseline o conecto TPV/banco"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{$json.should_nudge}}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "name": "Still in Blind Mode? (2h)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        1520,
+        300
+      ],
+      "notesInFlow": true,
+      "notes": "Si should_nudge === true, procede a enviar Nudge 1"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v20.0/{{$env.WHATSAPP_PHONE_NUMBER_ID}}/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{$env.WHATSAPP_ACCESS_TOKEN}}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ messaging_product: \"whatsapp\", to: $node[\"Parse & Store State\"].json.whatsapp, type: \"text\", text: { body: \"¡Hola \" + $node[\"Parse & Store State\"].json.owner_first_name + \"! 👋 Soy tu CFO Virtual de Simbionte.\\n\\nVi que dejaste para luego la configuración de tu restaurante \" + $node[\"Parse & Store State\"].json.restaurant_name + \". ¡Comprendo que el servicio diario no da tregua! 🍽️\\n\\nPara que no operes a ciegas y podamos proteger tus márgenes desde hoy, tienes 2 opciones de 60 segundos:\\n\\n1️⃣ Invita a tu gestoría/contable con 1 clic para que suban tu balance de forma segura:\\n🔗 \" + $node[\"Parse & Store State\"].json.advisor_invite_url + \"\\n\\n2️⃣ O haz una estimación rápida de 3 preguntas desde tu móvil:\\n🔗 \" + $node[\"Parse & Store State\"].json.baseline_url + \"\\n\\n¿Tienes alguna duda o prefieres que lo revisemos juntos? Responde a este mensaje.\" } }) }}",
+        "options": {}
+      },
+      "name": "WhatsApp Nudge 1 (2h - Baja Friccion)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        1760,
+        260
+      ],
+      "notesInFlow": true,
+      "notes": "Envia mensaje asistencial con invitacion segura a gestoria"
+    },
+    {
+      "parameters": {
+        "amount": 22,
+        "unit": "hours"
+      },
+      "name": "Wait 22 Hours (Total 24h)",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1,
+      "position": [
+        2000,
+        260
+      ],
+      "notesInFlow": true,
+      "notes": "Espera 22h adicionales para completar ventana de 24h (TTV objetivo)"
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{$env.SIMBIONTE_BACKEND_URL}}/api/v1/finance/baseline/recovery-status/?restaurant_id={{$node[\"Parse & Store State\"].json.restaurant_id}}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Internal-Service-Token",
+              "value": "={{$env.N8N_INTERNAL_API_TOKEN}}"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "Check Status 24h (Django)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        2220,
+        260
+      ],
+      "notesInFlow": true,
+      "notes": "Verificacion final a las 24h antes del nudge de aversion a la perdida"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{$json.should_nudge}}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "name": "Still in Blind Mode? (24h)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        2440,
+        260
+      ],
+      "notesInFlow": true,
+      "notes": "Si should_nudge === true, dispara WhatsApp Nudge 2"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v20.0/{{$env.WHATSAPP_PHONE_NUMBER_ID}}/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{$env.WHATSAPP_ACCESS_TOKEN}}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ messaging_product: \"whatsapp\", to: $node[\"Parse & Store State\"].json.whatsapp, type: \"text\", text: { body: \"⚠️ ALERTA DE DIRECCIÓN FINANCIERA — \" + $node[\"Parse & Store State\"].json.restaurant_name + \"\\n\\nHola \" + $node[\"Parse & Store State\"].json.owner_first_name + \", tu restaurante sigue en «Modo Ciego» tras 24h.\\n\\nEn hostelería, operar sin umbrales base de coste oculta una fuga media del 12% de tu margen neto en fluctuaciones de compras y mermas no detectadas.\\n\\nMientras esté inactivo, el Escudo de Simbionte no puede auditar tus facturas ni detectar desviaciones de margen frente a tus costes reales.\\n\\nBlindemos tu local en menos de 2 minutos completando tus 3 meses o estimación rápida:\\n👉 \" + $node[\"Parse & Store State\"].json.baseline_url + \"\\n\\nTu margen no espera.\" } }) }}",
+        "options": {}
+      },
+      "name": "WhatsApp Nudge 2 (24h - Aversion Perdida 12%)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        2680,
+        220
+      ],
+      "notesInFlow": true,
+      "notes": "Nudge prescriptivo de aversion a la perdida (fuga 12% margen)"
+    }
+  ],
+  "connections": {
+    "Webhook Baseline Skipped": {
+      "main": [
+        [
+          {
+            "node": "Verify HMAC Signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify HMAC Signature": {
+      "main": [
+        [
+          {
+            "node": "Is Signature Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Signature Valid?": {
+      "main": [
+        [
+          {
+            "node": "Respond Accepted 202",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Unauthorized 401",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Respond Accepted 202": {
+      "main": [
+        [
+          {
+            "node": "Parse & Store State",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse & Store State": {
+      "main": [
+        [
+          {
+            "node": "Wait 2 Hours",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait 2 Hours": {
+      "main": [
+        [
+          {
+            "node": "Check Status 2h (Django)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Status 2h (Django)": {
+      "main": [
+        [
+          {
+            "node": "Still in Blind Mode? (2h)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Still in Blind Mode? (2h)": {
+      "main": [
+        [
+          {
+            "node": "WhatsApp Nudge 1 (2h - Baja Friccion)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "WhatsApp Nudge 1 (2h - Baja Friccion)": {
+      "main": [
+        [
+          {
+            "node": "Wait 22 Hours (Total 24h)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait 22 Hours (Total 24h)": {
+      "main": [
+        [
+          {
+            "node": "Check Status 24h (Django)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Status 24h (Django)": {
+      "main": [
+        [
+          {
+            "node": "Still in Blind Mode? (24h)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Still in Blind Mode? (24h)": {
+      "main": [
+        [
+          {
+            "node": "WhatsApp Nudge 2 (24h - Aversion Perdida 12%)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {}
+}

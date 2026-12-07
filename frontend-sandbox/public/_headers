@@ -1,0 +1,14 @@
+# Cloudflare Pages / Static Hosting Security & Cache Headers
+
+# Forzar descarga y ejecución inmediata del Service Worker Kill-Switch sin caché
+/sw.js
+  Cache-Control: no-cache, no-store, must-revalidate, max-age=0
+  Pragma: no-cache
+  Expires: 0
+
+# Cabeceras de seguridad perimetral globales para toda la aplicación
+/*
+  X-Frame-Options: DENY
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), browsing-topics=()

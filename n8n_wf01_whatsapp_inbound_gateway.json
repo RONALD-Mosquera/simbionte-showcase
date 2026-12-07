@@ -1,0 +1,744 @@
+{
+  "name": "Simbionte WF-01 - WhatsApp Inbound Gateway & Tenant Auth",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "GET",
+        "path": "whatsapp-inbound",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "name": "Webhook Meta Verify (GET)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [
+        200,
+        140
+      ],
+      "webhookId": "simbionte-wf01-meta-verify-get",
+      "notesInFlow": true,
+      "notes": "Handshake de verificacion hub.challenge de Meta WhatsApp Cloud API"
+    },
+    {
+      "parameters": {
+        "language": "javaScript",
+        "jsCode": "const crypto = require(\"crypto\");\n\nconst item = $input.first();\nconst query = item.json.query || {};\n\nconst mode = String(query[\"hub.mode\"] || \"\");\nconst token = String(query[\"hub.verify_token\"] || \"\");\nconst challenge = String(query[\"hub.challenge\"] || \"\");\nconst expectedToken = String($env.WHATSAPP_VERIFY_TOKEN || \"\").trim();\n\nlet authorized = false;\nlet failureReason = \"\";\n\nif (!expectedToken) {\n  failureReason = \"MISSING_WHATSAPP_VERIFY_TOKEN\";\n} else if (mode !== \"subscribe\" || !challenge) {\n  failureReason = \"INVALID_HUB_PARAMS\";\n} else {\n  try {\n    const bufProvided = Buffer.from(token, \"utf8\");\n    const bufExpected = Buffer.from(expectedToken, \"utf8\");\n    if (bufProvided.length === bufExpected.length && crypto.timingSafeEqual(bufProvided, bufExpected)) {\n      authorized = true;\n    } else {\n      failureReason = \"VERIFY_TOKEN_MISMATCH\";\n    }\n  } catch (err) {\n    failureReason = \"VERIFY_ERROR: \" + err.message;\n  }\n}\n\nreturn [\n  {\n    json: {\n      authorized,\n      challenge,\n      failure_reason: failureReason\n    }\n  }\n];"
+      },
+      "name": "Verify Meta Challenge Token",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        140
+      ],
+      "notesInFlow": true,
+      "notes": "Valida hub.mode=subscribe y WHATSAPP_VERIFY_TOKEN (fail-closed)"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{$json.authorized}}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "name": "Is Meta Verify Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        680,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{$json.challenge}}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "name": "Respond Challenge 200",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        920,
+        80
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"error\":\"forbidden\",\"reason\":\"{{$json.failure_reason}}\"}",
+        "options": {
+          "responseCode": 403
+        }
+      },
+      "name": "Respond Verify Forbidden 403",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        920,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "whatsapp-inbound",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "name": "Webhook Meta Inbound (POST)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [
+        200,
+        440
+      ],
+      "webhookId": "simbionte-wf01-meta-inbound-post",
+      "notesInFlow": true,
+      "notes": "Receptor de eventos entrantes Meta WhatsApp Cloud API"
+    },
+    {
+      "parameters": {
+        "language": "javaScript",
+        "jsCode": "const crypto = require(\"crypto\");\n\nreturn (async () => {\nconst item = $input.first();\nconst headers = item.json.headers || {};\n\nconst appSecret = String($env.WHATSAPP_APP_SECRET || \"\").trim();\nconst sigHeader = headers[\"x-hub-signature-256\"] || headers[\"X-Hub-Signature-256\"] || \"\";\n\nlet signatureValid = false;\nlet failureReason = \"\";\n\nlet rawPayload = null;\nif (item.binary?.data) {\n  if (typeof this?.helpers?.getBinaryDataBuffer === \"function\") {\n    const buf = await this.helpers.getBinaryDataBuffer(0, \"data\");\n    rawPayload = buf.toString(\"utf8\");\n  } else if (item.binary.data.data) {\n    rawPayload = Buffer.from(item.binary.data.data, \"base64\").toString(\"utf8\");\n  }\n} else if (typeof item.json.rawBody === \"string\") {\n  rawPayload = item.json.rawBody;\n}\n\nif (!appSecret) {\n  failureReason = \"MISSING_WHATSAPP_APP_SECRET\";\n} else if (!sigHeader) {\n  failureReason = \"MISSING_X_HUB_SIGNATURE_256\";\n} else if (rawPayload === null) {\n  failureReason = \"MISSING_RAW_BODY\";\n} else {\n  const expectedHex = crypto\n    .createHmac(\"sha256\", appSecret)\n    .update(rawPayload, \"utf8\")\n    .digest(\"hex\");\n\n  const expectedSig = `sha256=${expectedHex}`;\n  const providedSig = String(sigHeader).trim().toLowerCase();\n\n  try {\n    const bufExpected = Buffer.from(expectedSig, \"utf8\");\n    const bufProvided = Buffer.from(providedSig, \"utf8\");\n    if (bufExpected.length === bufProvided.length && crypto.timingSafeEqual(bufExpected, bufProvided)) {\n      signatureValid = true;\n    } else {\n      failureReason = \"X_HUB_SIGNATURE_MISMATCH\";\n    }\n  } catch (err) {\n    failureReason = \"HMAC_VERIFICATION_ERROR: \" + err.message;\n  }\n}\n\nreturn [\n  {\n    json: {\n      ...item.json,\n      signature_valid: signatureValid,\n      failure_reason: failureReason\n    }\n  }\n];\n})();"
+      },
+      "name": "Verify X-Hub-Signature-256 (Fail-Closed)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        440
+      ],
+      "notesInFlow": true,
+      "notes": "Verificacion criptografica fail-closed contra $env.WHATSAPP_APP_SECRET"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{$json.signature_valid}}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "name": "Is Meta Signature Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        680,
+        440
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"error\":\"invalid_signature\",\"reason\":\"{{$json.failure_reason}}\"}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "name": "Respond Unauthorized 401",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        920,
+        580
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"status\":\"received\"}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "name": "Respond Ack 200 to Meta",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        920,
+        360
+      ],
+      "notesInFlow": true,
+      "notes": "ACK inmediato 200 OK a Meta para evitar reintentos antes de procesar"
+    },
+    {
+      "parameters": {
+        "language": "javaScript",
+        "jsCode": "const crypto = require(\"crypto\");\n\nconst MEDIA_ID_RE = /^[A-Za-z0-9_-]{4,128}$/;\nconst webhookItem = $node[\"Verify X-Hub-Signature-256 (Fail-Closed)\"].json;\nconst body = webhookItem.body || {};\nconst internalSecret = String($env.N8N_WEBHOOK_HMAC_SECRET || \"\").trim();\n\nif (!internalSecret) {\n  throw new Error(\"N8N_WEBHOOK_HMAC_SECRET is required for internal signed dispatch\");\n}\n\nfunction signPayload(payloadObj) {\n  const ts = String(Math.floor(Date.now() / 1000));\n  const eventId = crypto.randomUUID();\n  const rawBody = JSON.stringify({ ...payloadObj, event_id: eventId });\n  const sig = crypto\n    .createHmac(\"sha256\", internalSecret)\n    .update(`${ts}.${rawBody}`, \"utf8\")\n    .digest(\"hex\");\n  return {\n    hmac_timestamp: ts,\n    hmac_event_id: eventId,\n    hmac_signature: `sha256=${sig}`,\n    signed_body_json: rawBody\n  };\n}\n\nconst entries = Array.isArray(body.entry) ? body.entry : [];\nconst out = [];\n\nfor (const entry of entries) {\n  const changes = Array.isArray(entry.changes) ? entry.changes : [];\n  for (const change of changes) {\n    const value = change.value || {};\n    const metadata = value.metadata || {};\n    const messages = Array.isArray(value.messages) ? value.messages : [];\n\n    if (messages.length === 0) {\n      continue;\n    }\n\n    for (const msg of messages) {\n      const rawFrom = String(msg.from || \"\").trim();\n      if (!rawFrom) {\n        continue;\n      }\n      const phoneE164 = rawFrom.startsWith(\"+\") ? rawFrom : `+${rawFrom}`;\n      const waId = rawFrom.replace(/^\\+/, \"\");\n      const msgType = String(msg.type || \"unknown\").toLowerCase();\n\n      let textBody = \"\";\n      let mediaId = null;\n      let mimeType = null;\n      let filename = null;\n      let caption = \"\";\n      let routeTarget = \"unsupported\";\n      let unsupportedMessage = \"\";\n\n      if (msgType === \"text\") {\n        textBody = String(msg.text?.body || \"\").trim();\n        routeTarget = \"wf03\";\n      } else if (msgType === \"interactive\") {\n        textBody = String(\n          msg.interactive?.button_reply?.title ||\n          msg.interactive?.list_reply?.title ||\n          msg.interactive?.button_reply?.id ||\n          \"\"\n        ).trim();\n        routeTarget = \"wf03\";\n      } else if (msgType === \"button\") {\n        textBody = String(msg.button?.text || \"\").trim();\n        routeTarget = \"wf03\";\n      } else if (msgType === \"audio\") {\n        const rawMediaId = String(msg.audio?.id || \"\").trim();\n        mediaId = MEDIA_ID_RE.test(rawMediaId) ? rawMediaId : null;\n        mimeType = msg.audio?.mime_type || \"audio/ogg\";\n        routeTarget = mediaId ? \"audio_transcribe\" : \"unsupported\";\n      } else if (msgType === \"image\") {\n        const rawMediaId = String(msg.image?.id || \"\").trim();\n        mediaId = MEDIA_ID_RE.test(rawMediaId) ? rawMediaId : null;\n        mimeType = msg.image?.mime_type || \"image/jpeg\";\n        caption = String(msg.image?.caption || \"\").trim();\n        routeTarget = mediaId ? \"wf02\" : \"unsupported\";\n      } else if (msgType === \"document\") {\n        const rawMediaId = String(msg.document?.id || \"\").trim();\n        mediaId = MEDIA_ID_RE.test(rawMediaId) ? rawMediaId : null;\n        mimeType = msg.document?.mime_type || \"application/pdf\";\n        filename = msg.document?.filename || \"documento\";\n        caption = String(msg.document?.caption || \"\").trim();\n        const normalizedMime = String(mimeType).split(\";\")[0].trim().toLowerCase();\n        const isSpreadsheet =\n          /\\.(csv|xlsx|xls)$/i.test(filename) ||\n          [\n            \"text/csv\",\n            \"application/csv\",\n            \"application/vnd.ms-excel\",\n            \"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\"\n          ].includes(normalizedMime);\n        if (isSpreadsheet) {\n          routeTarget = \"unsupported\";\n          unsupportedMessage = `Los archivos CSV o Excel (${filename}) no se procesan por WhatsApp. Sube tus cuadrantes en /efficiency; por WhatsApp solo aceptamos facturas en PDF, JPG, PNG o WEBP.`;\n        } else {\n          routeTarget = mediaId ? \"wf02\" : \"unsupported\";\n        }\n      }\n\n      const basePayload = {\n        wa_id: waId,\n        phone_e164: phoneE164,\n        phone_number_id: String(metadata.phone_number_id || \"\"),\n        message_id: String(msg.id || \"\"),\n        wa_timestamp: String(msg.timestamp || \"\"),\n        type: msgType,\n        text_body: textBody,\n        media_id: mediaId,\n        mime_type: mimeType,\n        filename,\n        caption,\n        route_target: routeTarget,\n        unsupported_message: unsupportedMessage\n      };\n\n      const signed = routeTarget === \"wf02\" || routeTarget === \"wf03\"\n        ? signPayload(basePayload)\n        : { hmac_timestamp: \"\", hmac_event_id: \"\", hmac_signature: \"\", signed_body_json: \"\" };\n\n      out.push({\n        json: {\n          ...basePayload,\n          ...signed\n        }\n      });\n    }\n  }\n}\n\nreturn out;"
+      },
+      "name": "Extract WhatsApp Message & Route",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1160,
+        360
+      ],
+      "notesInFlow": true,
+      "notes": "Extrae from/message_id/type, normaliza E.164, filtra status callbacks y firma dispatch interno"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{$json.route_target}}",
+              "operation": "equals",
+              "value2": "wf02"
+            }
+          ]
+        }
+      },
+      "name": "Route: Multimodal (WF-02)?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        1400,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{$env.N8N_INTERNAL_WEBHOOK_BASE || \"http://localhost:5678\"}}/webhook/simbionte-wf02-multimodal",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "X-Simbionte-Timestamp",
+              "value": "={{$json.hmac_timestamp}}"
+            },
+            {
+              "name": "X-Simbionte-Event-Id",
+              "value": "={{$json.hmac_event_id}}"
+            },
+            {
+              "name": "X-Simbionte-Signature",
+              "value": "={{$json.hmac_signature}}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "string",
+        "body": "={{$json.signed_body_json}}",
+        "options": {
+          "timeout": 5000
+        }
+      },
+      "name": "Dispatch to WF-02 (Multimodal Ingestion)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        1680,
+        240
+      ],
+      "notesInFlow": true,
+      "notes": "Envia image/document de factura (PDF/JPG/PNG/WEBP) hacia WF-02 firmado con HMAC-SHA256"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{$json.route_target}}",
+              "operation": "equals",
+              "value2": "audio_transcribe"
+            }
+          ]
+        }
+      },
+      "name": "Is Audio Message?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        1660,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=https://graph.facebook.com/v20.0/{{$json.media_id}}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{$env.WHATSAPP_ACCESS_TOKEN}}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 5000
+        }
+      },
+      "name": "Get Audio Media URL (Meta)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        1920,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "language": "javaScript",
+        "jsCode": "const { URL } = require(\"url\");\n\nconst item = $input.first();\nconst rawUrl = String(item.json.url || \"\").trim();\nlet urlValid = false;\nlet safeUrl = \"\";\nlet ssrfReason = \"\";\n\ntry {\n  const parsed = new URL(rawUrl);\n  const host = parsed.hostname.toLowerCase();\n  const allowedExact = host === \"lookaside.fbsbx.com\" || host === \"graph.facebook.com\";\n  const allowedWildcard =\n    host.endsWith(\".fbsbx.com\") ||\n    host.endsWith(\".fbcdn.net\") ||\n    host.endsWith(\".whatsapp.net\");\n  if (parsed.protocol === \"https:\" && (allowedExact || allowedWildcard) && !parsed.username && !parsed.password) {\n    urlValid = true;\n    safeUrl = parsed.toString();\n  } else {\n    ssrfReason = \"SSRF_DISALLOWED_PROTOCOL_OR_HOST\";\n  }\n} catch (err) {\n  ssrfReason = \"INVALID_MEDIA_URL\";\n}\n\nreturn [\n  {\n    json: {\n      ...item.json,\n      url_valid: urlValid,\n      safe_url: safeUrl,\n      ssrf_reason: ssrfReason\n    }\n  }\n];"
+      },
+      "name": "Validate Audio URL (Anti-SSRF)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2040,
+        360
+      ],
+      "notesInFlow": true,
+      "notes": "Allowlist anti-SSRF HTTPS antes de enviar WHATSAPP_ACCESS_TOKEN"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{$json.url_valid}}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "name": "Is Audio Download URL Safe?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        2200,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{$json.safe_url}}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{$env.WHATSAPP_ACCESS_TOKEN}}"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "file"
+            }
+          },
+          "timeout": 10000
+        }
+      },
+      "name": "Download Audio Binary (Meta)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        2380,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{$env.STT_API_URL || \"https://api.openai.com/v1/audio/transcriptions\"}}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{$env.STT_API_KEY}}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "multipart-form-data",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "parameterType": "formBinaryData",
+              "name": "file",
+              "inputDataFieldName": "data"
+            },
+            {
+              "name": "model",
+              "value": "whisper-1"
+            },
+            {
+              "name": "language",
+              "value": "es"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "name": "Transcribe Audio (STT)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        2360,
+        360
+      ],
+      "notesInFlow": true,
+      "notes": "Transcribe nota de voz a texto en espanol antes de enrutar a WF-03"
+    },
+    {
+      "parameters": {
+        "language": "javaScript",
+        "jsCode": "const crypto = require(\"crypto\");\n\nconst sttOut = $input.first().json;\nconst ctx = $node[\"Is Audio Message?\"].json;\nconst internalSecret = String($env.N8N_WEBHOOK_HMAC_SECRET || \"\").trim();\n\nif (!internalSecret) {\n  throw new Error(\"N8N_WEBHOOK_HMAC_SECRET missing\");\n}\n\nconst transcribedText = String(sttOut.text || \"\").trim();\nif (!transcribedText) {\n  return [];\n}\n\nconst ts = String(Math.floor(Date.now() / 1000));\nconst eventId = crypto.randomUUID();\nconst payload = {\n  wa_id: ctx.wa_id,\n  phone_e164: ctx.phone_e164,\n  phone_number_id: ctx.phone_number_id,\n  message_id: ctx.message_id,\n  wa_timestamp: ctx.wa_timestamp,\n  type: \"audio\",\n  text_body: transcribedText,\n  route_target: \"wf03\",\n  event_id: eventId\n};\n\nconst rawBody = JSON.stringify(payload);\nconst sig = crypto\n  .createHmac(\"sha256\", internalSecret)\n  .update(`${ts}.${rawBody}`, \"utf8\")\n  .digest(\"hex\");\n\nreturn [\n  {\n    json: {\n      ...payload,\n      hmac_timestamp: ts,\n      hmac_event_id: eventId,\n      hmac_signature: `sha256=${sig}`,\n      signed_body_json: rawBody\n    }\n  }\n];"
+      },
+      "name": "Sign Transcribed Payload for WF-03",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2580,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{$json.route_target}}",
+              "operation": "equals",
+              "value2": "wf03"
+            }
+          ]
+        }
+      },
+      "name": "Is Supported Text/Interactive?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        1920,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{$env.N8N_INTERNAL_WEBHOOK_BASE || \"http://localhost:5678\"}}/webhook/simbionte-wf03-chat",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "X-Simbionte-Timestamp",
+              "value": "={{$json.hmac_timestamp}}"
+            },
+            {
+              "name": "X-Simbionte-Event-Id",
+              "value": "={{$json.hmac_event_id}}"
+            },
+            {
+              "name": "X-Simbionte-Signature",
+              "value": "={{$json.hmac_signature}}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "string",
+        "body": "={{$json.signed_body_json}}",
+        "options": {
+          "timeout": 5000
+        }
+      },
+      "name": "Dispatch to WF-03 (Conversational)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        2820,
+        460
+      ],
+      "notesInFlow": true,
+      "notes": "Enruta texto o audio transcrito hacia el Orquestador Conversacional WF-03"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v20.0/{{$env.WHATSAPP_PHONE_NUMBER_ID}}/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{$env.WHATSAPP_ACCESS_TOKEN}}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ messaging_product: \"whatsapp\", to: $json.wa_id, type: \"text\", text: { body: $json.unsupported_message || (\"Tipo de mensaje no soportado (\" + $json.type + \"). Puedes enviarme consultas de texto, notas de voz o facturas en PDF, JPG, PNG o WEBP.\") } }) }}",
+        "options": {}
+      },
+      "name": "Notify Unsupported Type (WhatsApp)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        2180,
+        660
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook Meta Verify (GET)": {
+      "main": [
+        [
+          {
+            "node": "Verify Meta Challenge Token",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Meta Challenge Token": {
+      "main": [
+        [
+          {
+            "node": "Is Meta Verify Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Meta Verify Valid?": {
+      "main": [
+        [
+          {
+            "node": "Respond Challenge 200",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Verify Forbidden 403",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook Meta Inbound (POST)": {
+      "main": [
+        [
+          {
+            "node": "Verify X-Hub-Signature-256 (Fail-Closed)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify X-Hub-Signature-256 (Fail-Closed)": {
+      "main": [
+        [
+          {
+            "node": "Is Meta Signature Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Meta Signature Valid?": {
+      "main": [
+        [
+          {
+            "node": "Respond Ack 200 to Meta",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Unauthorized 401",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Respond Ack 200 to Meta": {
+      "main": [
+        [
+          {
+            "node": "Extract WhatsApp Message & Route",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract WhatsApp Message & Route": {
+      "main": [
+        [
+          {
+            "node": "Route: Multimodal (WF-02)?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route: Multimodal (WF-02)?": {
+      "main": [
+        [
+          {
+            "node": "Dispatch to WF-02 (Multimodal Ingestion)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Is Audio Message?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Audio Message?": {
+      "main": [
+        [
+          {
+            "node": "Get Audio Media URL (Meta)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Is Supported Text/Interactive?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Audio Media URL (Meta)": {
+      "main": [
+        [
+          {
+            "node": "Validate Audio URL (Anti-SSRF)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Audio URL (Anti-SSRF)": {
+      "main": [
+        [
+          {
+            "node": "Is Audio Download URL Safe?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Audio Download URL Safe?": {
+      "main": [
+        [
+          {
+            "node": "Download Audio Binary (Meta)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Download Audio Binary (Meta)": {
+      "main": [
+        [
+          {
+            "node": "Transcribe Audio (STT)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Transcribe Audio (STT)": {
+      "main": [
+        [
+          {
+            "node": "Sign Transcribed Payload for WF-03",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign Transcribed Payload for WF-03": {
+      "main": [
+        [
+          {
+            "node": "Dispatch to WF-03 (Conversational)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Supported Text/Interactive?": {
+      "main": [
+        [
+          {
+            "node": "Dispatch to WF-03 (Conversational)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Notify Unsupported Type (WhatsApp)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Madrid",
+    "saveDataSuccessExecution": "none"
+  }
+}

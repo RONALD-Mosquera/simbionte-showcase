@@ -1,0 +1,279 @@
+{
+  "name": "Simbionte WF-04 - Onboarding TTV <24h & Alertas Proactivas",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "simbionte-critical-alert",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "name": "Webhook Critical Alert (Django)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [
+        200,
+        300
+      ],
+      "webhookId": "simbionte-wf04-critical-alert-webhook",
+      "notesInFlow": true,
+      "notes": "Receptor de alertas CRITICAL (PRICE_SPIKE, FRAUD_DETECTED) enviadas y firmadas por Django"
+    },
+    {
+      "parameters": {
+        "language": "javaScript",
+        "jsCode": "const crypto = require(\"crypto\");\n\nconst EVENT_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;\n\nreturn (async () => {\nconst item = $input.first();\nconst headers = item.json.headers || {};\nconst body = item.json.body || {};\n\nconst secret = String($env.N8N_WEBHOOK_HMAC_SECRET || \"\").trim();\nconst frontendUrl = String($env.SIMBIONTE_FRONTEND_URL || \"https://app.simbionte.net\").replace(/\\/+$/, \"\");\nconst tsHeader = headers[\"x-simbionte-timestamp\"] || headers[\"X-Simbionte-Timestamp\"];\nconst sigHeader = headers[\"x-simbionte-signature\"] || headers[\"X-Simbionte-Signature\"];\nconst incomingEventId = String(headers[\"x-simbionte-event-id\"] || headers[\"X-Simbionte-Event-Id\"] || \"\").trim();\n\nlet hmacValid = false;\nlet failureReason = \"\";\n\nif (!secret) {\n  failureReason = \"MISSING_ENV_SECRET\";\n} else if (!tsHeader || !sigHeader || !incomingEventId) {\n  failureReason = \"MISSING_SECURITY_HEADERS\";\n} else if (!EVENT_ID_RE.test(incomingEventId)) {\n  failureReason = \"INVALID_EVENT_ID_FORMAT\";\n} else {\n  const reqTime = parseInt(String(tsHeader), 10);\n  const now = Math.floor(Date.now() / 1000);\n  if (isNaN(reqTime) || Math.abs(now - reqTime) > 300) {\n    failureReason = \"TIMESTAMP_OUT_OF_BOUNDS\";\n  } else {\n    let rawPayload = null;\n    if (item.binary?.data) {\n      if (typeof this?.helpers?.getBinaryDataBuffer === \"function\") {\n        const buf = await this.helpers.getBinaryDataBuffer(0, \"data\");\n        rawPayload = buf.toString(\"utf8\");\n      } else if (item.binary.data.data) {\n        rawPayload = Buffer.from(item.binary.data.data, \"base64\").toString(\"utf8\");\n      }\n    } else if (typeof item.json.rawBody === \"string\") {\n      rawPayload = item.json.rawBody;\n    } else {\n      rawPayload = JSON.stringify(body);\n    }\n    const expectedHex = crypto\n      .createHmac(\"sha256\", secret)\n      .update(`${tsHeader}.${rawPayload}`, \"utf8\")\n      .digest(\"hex\");\n    const expectedSig = `sha256=${expectedHex}`;\n    const providedSig = String(sigHeader).trim().toLowerCase();\n    const sigToCompare = providedSig.startsWith(\"sha256=\") ? providedSig : `sha256=${providedSig}`;\n\n    try {\n      const bufExp = Buffer.from(expectedSig, \"utf8\");\n      const bufProv = Buffer.from(sigToCompare, \"utf8\");\n      if (bufExp.length === bufProv.length && crypto.timingSafeEqual(bufExp, bufProv)) {\n        const staticData = $getWorkflowStaticData(\"global\");\n        if (!staticData.seenEvents || typeof staticData.seenEvents !== \"object\") {\n          staticData.seenEvents = {};\n        }\n        for (const [k, seenTs] of Object.entries(staticData.seenEvents)) {\n          if (typeof seenTs !== \"number\" || now - seenTs > 360) {\n            delete staticData.seenEvents[k];\n          }\n        }\n        const keys = Object.keys(staticData.seenEvents);\n        if (keys.length >= 2000) {\n          for (const oldKey of keys.slice(0, keys.length - 1500)) {\n            delete staticData.seenEvents[oldKey];\n          }\n        }\n        if (Object.prototype.hasOwnProperty.call(staticData.seenEvents, incomingEventId)) {\n          failureReason = \"REPLAY_DETECTED\";\n        } else {\n          staticData.seenEvents[incomingEventId] = now;\n          hmacValid = true;\n        }\n      } else {\n        failureReason = \"SIGNATURE_MISMATCH\";\n      }\n    } catch (err) {\n      failureReason = \"HMAC_ERROR: \" + err.message;\n    }\n  }\n}\n\nconst notifyOptIn = body.notify_via_whatsapp === true;\nconst rawPhone = String(body.whatsapp || body.phone || body.owner_phone || \"\").trim();\nconst waId = rawPhone.replace(/^\\+/, \"\");\nconst alertType = String(body.alert_type || body.type || \"\").toUpperCase();\nconst severity = String(body.severity || \"CRITICAL\").toUpperCase();\nconst isSupportedCritical = severity === \"CRITICAL\" && (alertType === \"PRICE_SPIKE\" || alertType === \"FRAUD_DETECTED\" || Boolean(alertType));\n\nconst shouldNotify = Boolean(hmacValid && notifyOptIn && waId && isSupportedCritical);\n\n// Evaluacion de ventana de servicio en hosteleria (Europe/Madrid)\n// Horas pico: Comida 13:30-16:00 y Cena 20:30-23:30\nconst madridNow = DateTime.now().setZone(\"Europe/Madrid\");\nconst totalMins = madridNow.hour * 60 + madridNow.minute;\nconst inLunchPeak = totalMins >= (13 * 60 + 30) && totalMins < (16 * 60);\nconst inDinnerPeak = totalMins >= (20 * 60 + 30) && totalMins < (23 * 60 + 30);\nconst inPeakService = inLunchPeak || inDinnerPeak;\n\nconst disableWindow = String($env.SIMBIONTE_DISABLE_SERVICE_WINDOW || \"false\").toLowerCase() === \"true\" || body.bypass_service_window === true;\nconst immediateFraud = String($env.SIMBIONTE_FORCE_IMMEDIATE_FRAUD_ALERTS || \"true\").toLowerCase() !== \"false\" && alertType === \"FRAUD_DETECTED\";\n\nlet shouldDefer = false;\nlet resumeAtIso = madridNow.toISO();\nlet windowPolicy = \"immediate\";\n\nif (shouldNotify && inPeakService && !disableWindow && !immediateFraud) {\n  shouldDefer = true;\n  windowPolicy = inLunchPeak ? \"deferred_after_lunch_1605\" : \"deferred_after_dinner_2335\";\n  const targetDt = inLunchPeak\n    ? madridNow.set({ hour: 16, minute: 5, second: 0, millisecond: 0 })\n    : madridNow.set({ hour: 23, minute: 35, second: 0, millisecond: 0 });\n  resumeAtIso = targetDt.toISO();\n} else if (immediateFraud && inPeakService) {\n  windowPolicy = \"immediate_critical_fraud_override\";\n}\n\nconst alertId = String(body.alert_id || body.id || \"N/A\");\nconst restaurantName = String(body.restaurant_name || \"Tu Restaurante\").trim();\nconst title = String(body.title || (alertType === \"FRAUD_DETECTED\" ? \"Anomalía crítica de caja/TPV\" : \"Subida crítica de precio de proveedor\")).trim();\nconst summary = String(body.message || body.description || \"Se requiere tu revisión inmediata para proteger el margen.\").trim();\nconst impactEur = body.impact_eur !== undefined && body.impact_eur !== null ? `\\nImpacto estimado: *${body.impact_eur} €*` : \"\";\nconst rawTargetUrl = String(body.action_url || body.alerts_url || `${frontendUrl}/alerts`).trim();\nconst targetUrl = (rawTargetUrl.startsWith(frontendUrl) && (rawTargetUrl === frontendUrl || rawTargetUrl.startsWith(frontendUrl + \"/\")))\n  ? rawTargetUrl\n  : `${frontendUrl}/alerts`;\n\nconst headerText = alertType === \"FRAUD_DETECTED\"\n  ? \"🚨 Alerta Crítica: Fraude TPV\"\n  : \"📈 Alerta Crítica: Margen\";\n\nlet whatsappPayload;\nif (body.use_template === true && body.template_name) {\n  whatsappPayload = {\n    messaging_product: \"whatsapp\",\n    to: waId,\n    type: \"template\",\n    template: {\n      name: String(body.template_name),\n      language: { code: String(body.template_lang || \"es\") },\n      components: Array.isArray(body.template_components) ? body.template_components : []\n    }\n  };\n} else {\n  const bodyText = `*${restaurantName}* — ${title}\\n\\n${summary}${impactEur}\\n\\n[REF: Alert#${alertId}]`.slice(0, 1024);\n  whatsappPayload = {\n    messaging_product: \"whatsapp\",\n    recipient_type: \"individual\",\n    to: waId,\n    type: \"interactive\",\n    interactive: {\n      type: \"cta_url\",\n      header: {\n        type: \"text\",\n        text: headerText.slice(0, 60)\n      },\n      body: {\n        text: bodyText\n      },\n      footer: {\n        text: \"Simbionte Escudo Anti-HERMES\"\n      },\n      action: {\n        name: \"cta_url\",\n        parameters: {\n          display_text: alertType === \"FRAUD_DETECTED\" ? \"Auditar Caja Ahora\" : \"Revisar Sobrecoste\",\n          url: targetUrl\n        }\n      }\n    }\n  };\n}\n\nreturn [\n  {\n    json: {\n      hmac_valid: hmacValid,\n      failure_reason: failureReason,\n      event_id: incomingEventId,\n      should_notify: shouldNotify,\n      should_defer: shouldDefer,\n      resume_at_iso: resumeAtIso,\n      window_policy: windowPolicy,\n      alert_id: alertId,\n      alert_type: alertType,\n      wa_id: waId,\n      whatsapp_payload: whatsappPayload\n    }\n  }\n];\n})();"
+      },
+      "name": "Verify HMAC & Evaluate Service Window",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        300
+      ],
+      "notesInFlow": true,
+      "notes": "Verifica HMAC fail-closed, opt-in notify_via_whatsapp y ventana de servicio 13:30-16:00 / 20:30-23:30 Europe/Madrid"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{$json.hmac_valid}}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "name": "Is HMAC Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        680,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"error\":\"invalid_signature\",\"reason\":\"{{$json.failure_reason}}\"}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "name": "Respond Unauthorized 401",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        920,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"status\":\"accepted\",\"window_policy\":\"{{$json.window_policy}}\"}",
+        "options": {
+          "responseCode": 202
+        }
+      },
+      "name": "Respond Accepted 202",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        920,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{$json.should_notify}}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "name": "Should Notify via WhatsApp?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        1160,
+        220
+      ],
+      "notesInFlow": true,
+      "notes": "Respeta notify_via_whatsapp == true y presencia de telefono valido"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{$json.should_defer}}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "name": "In Peak Service Window? (Defer to Valley)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        1400,
+        220
+      ],
+      "notesInFlow": true,
+      "notes": "Diferir PRICE_SPIKE en hora pico vs envio inmediato para FRAUD_DETECTED"
+    },
+    {
+      "parameters": {
+        "resume": "specificTime",
+        "dateTime": "={{$json.resume_at_iso}}"
+      },
+      "name": "Wait Until Service Valley Window",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1,
+      "position": [
+        1660,
+        120
+      ],
+      "notesInFlow": true,
+      "notes": "Pausa hasta el cierre del servicio pico (16:05 o 23:35 Europe/Madrid)"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v20.0/{{$env.WHATSAPP_PHONE_NUMBER_ID}}/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{$env.WHATSAPP_ACCESS_TOKEN}}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{JSON.stringify($json.whatsapp_payload)}}",
+        "options": {}
+      },
+      "name": "Send Critical Alert WhatsApp (Interactive CTA)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        1940,
+        240
+      ],
+      "notesInFlow": true,
+      "notes": "Envia alerta critica con boton interactivo o plantilla via Meta Cloud API"
+    }
+  ],
+  "connections": {
+    "Webhook Critical Alert (Django)": {
+      "main": [
+        [
+          {
+            "node": "Verify HMAC & Evaluate Service Window",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify HMAC & Evaluate Service Window": {
+      "main": [
+        [
+          {
+            "node": "Is HMAC Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is HMAC Valid?": {
+      "main": [
+        [
+          {
+            "node": "Respond Accepted 202",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Unauthorized 401",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Respond Accepted 202": {
+      "main": [
+        [
+          {
+            "node": "Should Notify via WhatsApp?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Should Notify via WhatsApp?": {
+      "main": [
+        [
+          {
+            "node": "In Peak Service Window? (Defer to Valley)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "In Peak Service Window? (Defer to Valley)": {
+      "main": [
+        [
+          {
+            "node": "Wait Until Service Valley Window",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send Critical Alert WhatsApp (Interactive CTA)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait Until Service Valley Window": {
+      "main": [
+        [
+          {
+            "node": "Send Critical Alert WhatsApp (Interactive CTA)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Madrid",
+    "saveDataSuccessExecution": "none"
+  }
+}

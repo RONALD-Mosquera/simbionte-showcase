@@ -1,0 +1,8 @@
+# Fallback legacy para Nixpacks; Railway prioriza backend/Dockerfile cuando existe.
+providers = ["python"]
+
+[phases.setup]
+nixPkgs = ["...", "gcc", "postgresql"]
+
+[start]
+cmd = "bash start.sh"

@@ -1,0 +1,76 @@
+# ============================================================
+# Simbionte Backend v1.0 — Requirements
+# ============================================================
+
+# --- Core Django ---
+Django>=5.1,<6.1
+djangorestframework==3.16.1
+
+# --- Autenticación JWT ---
+djangorestframework-simplejwt==5.5.0
+PyJWT>=2.9.0
+dj-rest-auth==7.2.0
+django-allauth==65.19.2
+
+# --- CORS ---
+django-cors-headers==4.7.0
+
+# --- Base de datos PostgreSQL ---
+psycopg[c]>=3.2.3                     # Driver PostgreSQL nativo para Docker en Vultr
+dj-database-url==2.3.0         # Parseo de DATABASE_URL desde variable de entorno
+
+# --- Variables de entorno ---
+python-dotenv==1.0.1
+
+# --- Servidor WSGI para producción ---
+gunicorn==23.0.0
+
+# --- Archivos estáticos en producción ---
+whitenoise==6.9.0
+
+# --- Object Storage S3 / Bucket (Railway) para /media en producción ---
+django-storages[s3]>=1.14.4,<2.0.0
+boto3>=1.35.0
+
+# --- Procesamiento de imágenes (facturas OCR) ---
+Pillow==11.1.0
+pypdf>=5.0.0,<6.0.0
+
+# --- Utilidades ---
+requests==2.32.3               # HTTP client para llamadas a APIs de TPVs (Ágora, Square, etc.)
+
+# --- Seguridad y Encriptación ---
+cryptography>=41.0.0          # Encriptación manual (Fernet) de tokens de terceros
+
+# ============================================================
+# FASE 3 — Motor asíncrono y enrutador Híbrido IA
+# ============================================================
+# LLM Providers
+# Sistema 1 (OCR multimodal) → Gemini. Sistema 2 + agente CFO → DeepSeek.
+# Ref: https://ai.google.dev/gemini-api/docs/models  (los IDs de modelo se retiran:
+# por eso GEMINI_OCR_MODEL usa alias "-latest" y NO está fijado en el código)
+google-genai==0.3.0            # Provider Gemini (Sistema 1: OCR de facturas)
+tiktoken==0.8.0                # Conteo local de tokens para DeepSeek y presupuesto
+
+# DeepSeek se consume vía su API compatible con OpenAI usando `requests` (ya incluido
+# arriba). No se añade el SDK `openai` para no incorporar una dependencia pesada que
+# solo se usaría como cliente HTTP.
+
+# Infraestructura Asíncrona
+celery[redis]==5.4.0           # Tareas asíncronas (extra [redis] requiere redis<6.0.0)
+kombu==5.6.2                   # Fijado <5.7.0: kombu 5.7+ exige redis>=6.1.0 y falla con redis==5.2.1
+redis==5.2.1                   # Broker para Celery y caché
+
+# Integraciones de Terceros (Open Banking, etc.)
+plaid-python==26.0.0
+
+# --- Autenticación WebAuthn ---
+webauthn>=2.3.0,<=3.0.0
+
+# --- Carga Manual Histórica / Plantillas Excel Seguras ---
+openpyxl>=3.1.5,<3.2.0
+defusedxml>=0.7.1,<0.8.0
+
+# --- Observabilidad (Sprint B4) ---
+sentry-sdk[django,celery]>=2.20.0,<3.0.0
+

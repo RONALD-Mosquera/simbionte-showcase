@@ -1,0 +1,28 @@
+<svg viewBox="0 0 150 150" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="simbionte-gradient" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7C3AED" />   <stop offset="50%" stop-color="#0EA5E9" />  <stop offset="100%" stop-color="#00FF66" /> </linearGradient>
+
+    <filter id="neon-glow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="6" result="blur" />
+      <feComposite in="SourceGraphic" in2="blur" operator="over" />
+    </filter>
+  </defs>
+
+  <g filter="url(#neon-glow)">
+    <path
+      d="M102.5 25H47.5C35.07 25 25 35.07 25 47.5V57.5C25 69.93 35.07 80 47.5 80H82.5C89.4 80 95 85.6 95 92.5V102.5C95 109.4 89.4 115 82.5 115H25V135H82.5C94.93 135 105 124.93 105 112.5V102.5C105 90.07 94.93 80 82.5 80H47.5C40.6 80 35 74.4 35 67.5V57.5C35 50.6 40.6 45 47.5 45H102.5V25Z"
+      fill="url(#simbionte-gradient)"
+    />
+    <path 
+      d="M102.5 25 L82.5 45 L47.5 45 L25 25 Z" 
+      fill="white" 
+      fill-opacity="0.1" 
+    />
+    <path 
+      d="M82.5 115 L105 135 L47.5 135 L25 115 Z" 
+      fill="black" 
+      fill-opacity="0.2" 
+    />
+  </g>
+</svg>

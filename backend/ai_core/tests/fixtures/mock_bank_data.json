@@ -1,0 +1,92 @@
+{
+    "transactions": [
+        {
+            "id": "txn_4480",
+            "date": "2026-09-17",
+            "description": "INGRESO TPV STRIPE",
+            "amount": 1119.44,
+            "type": "income",
+            "category": "sales"
+        },
+        {
+            "id": "txn_4737",
+            "date": "2026-09-18",
+            "description": "INGRESO TPV STRIPE",
+            "amount": 1215.64,
+            "type": "income",
+            "category": "sales"
+        },
+        {
+            "id": "txn_9920",
+            "date": "2026-09-19",
+            "description": "INGRESO TPV STRIPE",
+            "amount": 1432.05,
+            "type": "income",
+            "category": "sales"
+        },
+        {
+            "id": "txn_3163",
+            "date": "2026-09-20",
+            "description": "INGRESO TPV STRIPE",
+            "amount": 973.08,
+            "type": "income",
+            "category": "sales"
+        },
+        {
+            "id": "txn_1815",
+            "date": "2026-09-21",
+            "description": "INGRESO TPV STRIPE",
+            "amount": 920.83,
+            "type": "income",
+            "category": "sales"
+        },
+        {
+            "id": "txn_6800",
+            "date": "2026-09-22",
+            "description": "INGRESO TPV STRIPE",
+            "amount": 1170.7,
+            "type": "income",
+            "category": "sales"
+        },
+        {
+            "id": "txn_5599",
+            "date": "2026-09-23",
+            "description": "INGRESO TPV STRIPE",
+            "amount": 1497.54,
+            "type": "income",
+            "category": "sales"
+        },
+        {
+            "id": "txn_dup_8858",
+            "date": "2026-09-19",
+            "description": "SUSCRIPCION SOFTWARE GESTION",
+            "amount": -49.99,
+            "type": "expense",
+            "category": "software"
+        },
+        {
+            "id": "txn_dup_5386",
+            "date": "2026-09-19",
+            "description": "SUSCRIPCION SOFTWARE GESTION",
+            "amount": -49.99,
+            "type": "expense",
+            "category": "software"
+        },
+        {
+            "id": "txn_spike_4199",
+            "date": "2026-09-23",
+            "description": "FACTURA LUZ IBERDROLA",
+            "amount": -1250.0,
+            "type": "expense",
+            "category": "utilities"
+        },
+        {
+            "id": "txn_anomaly_9893",
+            "date": "2026-09-22",
+            "description": "INGRESO TPV STRIPE",
+            "amount": 120.0,
+            "type": "income",
+            "category": "sales"
+        }
+    ]
+}

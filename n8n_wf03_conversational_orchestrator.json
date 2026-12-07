@@ -1,0 +1,308 @@
+{
+  "name": "Simbionte WF-03 - Orquestador Conversacional WhatsApp",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "simbionte-wf03-chat",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "name": "Webhook WF-03 Chat",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [
+        200,
+        300
+      ],
+      "webhookId": "simbionte-wf03-chat-webhook",
+      "notesInFlow": true,
+      "notes": "Recibe consultas de texto o audio transcrito desde WF-01 firmadas con HMAC"
+    },
+    {
+      "parameters": {
+        "language": "javaScript",
+        "jsCode": "const crypto = require(\"crypto\");\n\nconst EVENT_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;\n\nreturn (async () => {\nconst item = $input.first();\nconst headers = item.json.headers || {};\nconst body = item.json.body || {};\n\nconst secret = String($env.N8N_WEBHOOK_HMAC_SECRET || \"\").trim();\nconst tsHeader = headers[\"x-simbionte-timestamp\"] || headers[\"X-Simbionte-Timestamp\"];\nconst sigHeader = headers[\"x-simbionte-signature\"] || headers[\"X-Simbionte-Signature\"];\nconst incomingEventId = String(headers[\"x-simbionte-event-id\"] || headers[\"X-Simbionte-Event-Id\"] || \"\").trim();\n\nlet isValid = false;\nlet failureReason = \"\";\n\nif (!secret) {\n  failureReason = \"MISSING_ENV_SECRET\";\n} else if (!tsHeader || !sigHeader || !incomingEventId) {\n  failureReason = \"MISSING_SECURITY_HEADERS\";\n} else if (!EVENT_ID_RE.test(incomingEventId)) {\n  failureReason = \"INVALID_EVENT_ID_FORMAT\";\n} else {\n  const reqTime = parseInt(String(tsHeader), 10);\n  const now = Math.floor(Date.now() / 1000);\n  if (isNaN(reqTime) || Math.abs(now - reqTime) > 300) {\n    failureReason = \"TIMESTAMP_OUT_OF_BOUNDS\";\n  } else {\n    let rawPayload = null;\n    if (item.binary?.data) {\n      if (typeof this?.helpers?.getBinaryDataBuffer === \"function\") {\n        const buf = await this.helpers.getBinaryDataBuffer(0, \"data\");\n        rawPayload = buf.toString(\"utf8\");\n      } else if (item.binary.data.data) {\n        rawPayload = Buffer.from(item.binary.data.data, \"base64\").toString(\"utf8\");\n      }\n    } else if (typeof item.json.rawBody === \"string\") {\n      rawPayload = item.json.rawBody;\n    } else {\n      rawPayload = JSON.stringify(body);\n    }\n    const expectedHex = crypto\n      .createHmac(\"sha256\", secret)\n      .update(`${tsHeader}.${rawPayload}`, \"utf8\")\n      .digest(\"hex\");\n    const expectedSig = `sha256=${expectedHex}`;\n    const providedSig = String(sigHeader).trim().toLowerCase();\n    const sigToCompare = providedSig.startsWith(\"sha256=\") ? providedSig : `sha256=${providedSig}`;\n\n    try {\n      const bufExp = Buffer.from(expectedSig, \"utf8\");\n      const bufProv = Buffer.from(sigToCompare, \"utf8\");\n      if (bufExp.length === bufProv.length && crypto.timingSafeEqual(bufExp, bufProv)) {\n        const staticData = $getWorkflowStaticData(\"global\");\n        if (!staticData.seenEvents || typeof staticData.seenEvents !== \"object\") {\n          staticData.seenEvents = {};\n        }\n        for (const [k, seenTs] of Object.entries(staticData.seenEvents)) {\n          if (typeof seenTs !== \"number\" || now - seenTs > 360) {\n            delete staticData.seenEvents[k];\n          }\n        }\n        const keys = Object.keys(staticData.seenEvents);\n        if (keys.length >= 2000) {\n          for (const oldKey of keys.slice(0, keys.length - 1500)) {\n            delete staticData.seenEvents[oldKey];\n          }\n        }\n        if (Object.prototype.hasOwnProperty.call(staticData.seenEvents, incomingEventId)) {\n          failureReason = \"REPLAY_DETECTED\";\n        } else {\n          staticData.seenEvents[incomingEventId] = now;\n          isValid = true;\n        }\n      } else {\n        failureReason = \"SIGNATURE_MISMATCH\";\n      }\n    } catch (err) {\n      failureReason = \"HMAC_ERROR: \" + err.message;\n    }\n  }\n}\n\nconst rawWaId = String(body.wa_id || body.from || \"\").trim();\nconst rawPhone = String(body.phone_e164 || body.phone || rawWaId).trim();\nconst phoneE164 = rawPhone ? (rawPhone.startsWith(\"+\") ? rawPhone : `+${rawPhone}`) : \"\";\nconst waId = (rawWaId || rawPhone).replace(/^\\+/, \"\");\nconst textBody = String(body.text_body || body.message || \"\").trim().slice(0, 1000);\n\nconst hasInput = Boolean(isValid && phoneE164 && waId && textBody);\n\nreturn [\n  {\n    json: {\n      hmac_valid: isValid,\n      has_input: hasInput,\n      failure_reason: failureReason || (hasInput ? \"\" : \"EMPTY_PHONE_OR_MESSAGE\"),\n      event_id: incomingEventId,\n      wa_id: waId,\n      phone_e164: phoneE164,\n      message_id: String(body.message_id || \"\"),\n      source_type: String(body.type || body.source_type || \"text\"),\n      text_body: textBody\n    }\n  }\n];\n})();"
+      },
+      "name": "Verify Internal HMAC & Normalize Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        300
+      ],
+      "notesInFlow": true,
+      "notes": "Verifica HMAC, X-Simbionte-Event-Id, ventana <=300s y anti-replay TTL 360s; normaliza E.164"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{$json.hmac_valid}}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "name": "Is Internal HMAC Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        680,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"error\":\"invalid_signature_or_replay\",\"reason\":\"{{$json.failure_reason}}\"}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "name": "Respond Unauthorized 401",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        920,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"status\":\"accepted\",\"event_id\":\"{{$json.event_id}}\"}",
+        "options": {
+          "responseCode": 202
+        }
+      },
+      "name": "Respond Accepted 202",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        920,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{$json.has_input}}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "name": "Has Valid Chat Input?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        1140,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "language": "javaScript",
+        "jsCode": "const crypto = require(\"crypto\");\n\nreturn (async () => {\nconst item = $input.first().json;\nconst secret = String($env.N8N_WEBHOOK_HMAC_SECRET || \"\").trim();\nconst backendUrl = String($env.SIMBIONTE_BACKEND_URL || \"\").replace(/\\/+$/, \"\");\nconst frontendUrl = String($env.SIMBIONTE_FRONTEND_URL || \"https://app.simbionte.net\").replace(/\\/+$/, \"\");\n\nif (!secret || !backendUrl) {\n  throw new Error(\"N8N_WEBHOOK_HMAC_SECRET and SIMBIONTE_BACKEND_URL are required\");\n}\n\nconst eventId = item.event_id;\nconst ts = String(Math.floor(Date.now() / 1000));\nconst requestPayload = {\n  event_id: eventId,\n  phone: item.phone_e164,\n  wa_id: item.wa_id,\n  message_id: item.message_id,\n  message: item.text_body,\n  channel: \"whatsapp\",\n  source_type: item.source_type\n};\n\nconst rawBody = JSON.stringify(requestPayload);\nconst signature = \"sha256=\" + crypto\n  .createHmac(\"sha256\", secret)\n  .update(`${ts}.${rawBody}`, \"utf8\")\n  .digest(\"hex\");\n\nconst parseRespBody = (raw) => {\n  if (typeof raw === \"string\" && raw.trim()) {\n    try {\n      return JSON.parse(raw);\n    } catch (_) {\n      return { message: raw };\n    }\n  }\n  return raw && typeof raw === \"object\" ? raw : {};\n};\n\nlet statusCode = 500;\nlet respBody = {};\nlet transportError = \"\";\nlet isTimeout = false;\n\ntry {\n  const res = await $helpers.httpRequest({\n    method: \"POST\",\n    url: `${backendUrl}/api/v1/auth/webhooks/n8n-whatsapp-chat/`,\n    headers: {\n      \"Content-Type\": \"application/json\",\n      \"X-Simbionte-Timestamp\": ts,\n      \"X-Simbionte-Event-Id\": eventId,\n      \"X-Simbionte-Signature\": signature\n    },\n    body: rawBody,\n    json: false,\n    ignoreHttpStatusErrors: true,\n    returnFullResponse: true,\n    timeout: 25000\n  });\n  statusCode = Number(res.statusCode || res.status || 500);\n  respBody = parseRespBody(res.body ?? res.data);\n} catch (err) {\n  statusCode = Number(err.statusCode || err.response?.status || err.response?.statusCode || 504);\n  transportError = String(err.message || \"Timeout\");\n  isTimeout = statusCode === 504 || /timeout|ETIMEDOUT|ECONNABORTED/i.test(transportError);\n  respBody = parseRespBody(err.response?.data || err.response?.body);\n}\n\nlet deliveryMode = \"text\";\nlet whatsappPayload;\n\nif (statusCode >= 200 && statusCode < 300) {\n  const mainMessage = String(respBody.message || \"\").trim() || \"No se pudo generar respuesta.\";\n  const abstained = respBody.abstained === true;\n  const missingCta = respBody.missing_data_cta || respBody.metadata?.missing_data_cta || null;\n\n  if (abstained && missingCta && (missingCta.route || missingCta.url)) {\n    deliveryMode = \"cta_button\";\n    const targetUrl = missingCta.url\n      ? String(missingCta.url)\n      : `${frontendUrl}${String(missingCta.route).startsWith(\"/\") ? \"\" : \"/\"}${missingCta.route}`;\n    const displayText = String(missingCta.label || \"Conectar Dato\").trim().slice(0, 20);\n    const interactiveBody = mainMessage.slice(0, 1024);\n\n    whatsappPayload = {\n      messaging_product: \"whatsapp\",\n      recipient_type: \"individual\",\n      to: item.wa_id,\n      type: \"interactive\",\n      interactive: {\n        type: \"cta_url\",\n        header: {\n          type: \"text\",\n          text: \"Simbionte CFO IA\"\n        },\n        body: {\n          text: interactiveBody\n        },\n        footer: {\n          text: \"Escudo Anti-HERMES · Cero Alucinación\"\n        },\n        action: {\n          name: \"cta_url\",\n          parameters: {\n            display_text: displayText,\n            url: targetUrl\n          }\n        }\n      }\n    };\n  } else {\n    deliveryMode = \"text\";\n    const rawCitations = Array.isArray(respBody.citations)\n      ? respBody.citations\n      : Array.isArray(respBody.data_references)\n        ? respBody.data_references\n        : [];\n\n    const formattedRefs = [];\n    for (const c of rawCitations) {\n      let refTag = \"\";\n      if (typeof c === \"string\") {\n        const trimmed = c.trim();\n        refTag = trimmed.startsWith(\"[REF:\") ? trimmed : `[REF: ${trimmed}]`;\n      } else if (c && typeof c === \"object\") {\n        const rawRef = c.ref || (c.entity && c.id ? `${c.entity}#${c.id}` : c.id || \"\");\n        if (rawRef) {\n          const strRef = String(rawRef).trim();\n          refTag = strRef.startsWith(\"[REF:\") ? strRef : `[REF: ${strRef}]`;\n        }\n      }\n      if (refTag && !mainMessage.includes(refTag) && !formattedRefs.includes(refTag)) {\n        formattedRefs.push(refTag);\n      }\n    }\n\n    let finalMessage = mainMessage;\n    if (abstained && missingCta && missingCta.label) {\n      finalMessage += `\\n\\n👉 Acción sugerida: *${String(missingCta.label).trim()}*`;\n    }\n    if (formattedRefs.length > 0) {\n      finalMessage += `\\n\\n📎 *Fuentes verificadas:*\\n${formattedRefs.slice(0, 8).map(r => `• ${r}`).join(\"\\n\")}`;\n    }\n\n    whatsappPayload = {\n      messaging_product: \"whatsapp\",\n      to: item.wa_id,\n      type: \"text\",\n      text: {\n        preview_url: false,\n        body: finalMessage.slice(0, 4096)\n      }\n    };\n  }\n} else if (statusCode === 403 || statusCode === 404) {\n  const detail = String(respBody.detail || respBody.error || \"\").trim();\n  whatsappPayload = {\n    messaging_product: \"whatsapp\",\n    to: item.wa_id,\n    type: \"text\",\n    text: {\n      body: detail || \"🔒 Tu número de WhatsApp no está vinculado a un restaurante activo en Simbionte o no tiene permisos para esta consulta.\"\n    }\n  };\n} else if (statusCode === 429) {\n  whatsappPayload = {\n    messaging_product: \"whatsapp\",\n    to: item.wa_id,\n    type: \"text\",\n    text: {\n      body: \"⏳ Has enviado demasiadas consultas seguidas. Por favor, espera unos segundos antes de enviar la siguiente.\"\n    }\n  };\n} else if (statusCode === 400) {\n  const detail = String(respBody.detail || respBody.error || respBody.message || \"\").trim();\n  whatsappPayload = {\n    messaging_product: \"whatsapp\",\n    to: item.wa_id,\n    type: \"text\",\n    text: {\n      body: detail || \"⚠️ No pude interpretar esa consulta. Intenta reformularla con más detalle (máximo 1000 caracteres).\"\n    }\n  };\n} else if (statusCode === 502 || statusCode === 503) {\n  whatsappPayload = {\n    messaging_product: \"whatsapp\",\n    to: item.wa_id,\n    type: \"text\",\n    text: {\n      body: `⚠️ El motor CFO IA no está disponible temporalmente (${statusCode}). Por favor, reintenta en unos segundos.`\n    }\n  };\n} else if (isTimeout) {\n  whatsappPayload = {\n    messaging_product: \"whatsapp\",\n    to: item.wa_id,\n    type: \"text\",\n    text: {\n      body: \"⏱️ Tu consulta tardó más de 25s en completarse (timeout). Por favor, inténtalo de nuevo en unos segundos.\"\n    }\n  };\n} else {\n  whatsappPayload = {\n    messaging_product: \"whatsapp\",\n    to: item.wa_id,\n    type: \"text\",\n    text: {\n      body: `⚠️ Error temporal al procesar tu consulta (${statusCode}). Por favor, inténtalo de nuevo en unos segundos.`\n    }\n  };\n}\n\nreturn [\n  {\n    json: {\n      delivery_mode: deliveryMode,\n      status_code: statusCode,\n      event_id: eventId,\n      wa_id: item.wa_id,\n      abstained: Boolean(respBody.abstained),\n      latency_ms: respBody.latency_ms ?? null,\n      whatsapp_payload: whatsappPayload\n    }\n  }\n];\n})();"
+      },
+      "name": "Sign HMAC & Call Django CFO Chat (<5s)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1380,
+        240
+      ],
+      "notesInFlow": true,
+      "notes": "Propaga X-Simbionte-Event-Id, firma HMAC (ts.rawBody) y llama a /api/v1/auth/webhooks/n8n-whatsapp-chat/ (timeout 25000ms)"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{$json.delivery_mode}}",
+              "operation": "equals",
+              "value2": "cta_button"
+            }
+          ]
+        }
+      },
+      "name": "Abstained with missing_data_cta?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        1640,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v20.0/{{$env.WHATSAPP_PHONE_NUMBER_ID}}/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{$env.WHATSAPP_ACCESS_TOKEN}}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{JSON.stringify($json.whatsapp_payload)}}",
+        "options": {}
+      },
+      "name": "Send WhatsApp Interactive CTA",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        1920,
+        140
+      ],
+      "notesInFlow": true,
+      "notes": "Envia boton interactivo cta_url cuando abstained === true y existe missing_data_cta"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v20.0/{{$env.WHATSAPP_PHONE_NUMBER_ID}}/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{$env.WHATSAPP_ACCESS_TOKEN}}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{JSON.stringify($json.whatsapp_payload)}}",
+        "options": {}
+      },
+      "name": "Send WhatsApp Clinical Response",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        1920,
+        340
+      ],
+      "notesInFlow": true,
+      "notes": "Envia respuesta clinica verificada con citas [REF: ...]"
+    }
+  ],
+  "connections": {
+    "Webhook WF-03 Chat": {
+      "main": [
+        [
+          {
+            "node": "Verify Internal HMAC & Normalize Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Internal HMAC & Normalize Input": {
+      "main": [
+        [
+          {
+            "node": "Is Internal HMAC Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Internal HMAC Valid?": {
+      "main": [
+        [
+          {
+            "node": "Respond Accepted 202",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Unauthorized 401",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Respond Accepted 202": {
+      "main": [
+        [
+          {
+            "node": "Has Valid Chat Input?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Valid Chat Input?": {
+      "main": [
+        [
+          {
+            "node": "Sign HMAC & Call Django CFO Chat (<5s)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Sign HMAC & Call Django CFO Chat (<5s)": {
+      "main": [
+        [
+          {
+            "node": "Abstained with missing_data_cta?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Abstained with missing_data_cta?": {
+      "main": [
+        [
+          {
+            "node": "Send WhatsApp Interactive CTA",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send WhatsApp Clinical Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Madrid",
+    "saveDataSuccessExecution": "none"
+  }
+}

@@ -1,0 +1,279 @@
+{
+  "name": "Simbionte WF-05 - Retención Trial Día 5-6 & Upgrade Anual",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "simbionte-trial-retention",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "name": "Webhook Trial Retention (Django)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [
+        200,
+        300
+      ],
+      "webhookId": "simbionte-wf05-trial-retention-webhook",
+      "notesInFlow": true,
+      "notes": "Receptor de eventos WF-05 Día 5-6 (trial.retention_day5) firmados por Django"
+    },
+    {
+      "parameters": {
+        "language": "javaScript",
+        "jsCode": "const crypto = require(\"crypto\");\n\nconst EVENT_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;\n\nreturn (async () => {\nconst item = $input.first();\nconst headers = item.json.headers || {};\nconst body = item.json.body || {};\n\nconst secret = String($env.N8N_WEBHOOK_HMAC_SECRET || \"\").trim();\nconst frontendUrl = String($env.SIMBIONTE_FRONTEND_URL || \"https://app.simbionte.net\").replace(/\\/+$/, \"\");\nconst tsHeader = headers[\"x-simbionte-timestamp\"] || headers[\"X-Simbionte-Timestamp\"];\nconst sigHeader = headers[\"x-simbionte-signature\"] || headers[\"X-Simbionte-Signature\"];\nconst incomingEventId = String(headers[\"x-simbionte-event-id\"] || headers[\"X-Simbionte-Event-Id\"] || body.event_id || \"\").trim();\n\nlet hmacValid = false;\nlet failureReason = \"\";\n\nif (!secret) {\n  failureReason = \"MISSING_ENV_SECRET\";\n} else if (!tsHeader || !sigHeader || !incomingEventId) {\n  failureReason = \"MISSING_SECURITY_HEADERS\";\n} else if (!EVENT_ID_RE.test(incomingEventId)) {\n  failureReason = \"INVALID_EVENT_ID_FORMAT\";\n} else {\n  const reqTime = parseInt(String(tsHeader), 10);\n  const now = Math.floor(Date.now() / 1000);\n  if (isNaN(reqTime) || Math.abs(now - reqTime) > 300) {\n    failureReason = \"TIMESTAMP_OUT_OF_BOUNDS\";\n  } else {\n    let rawPayload = null;\n    if (item.binary?.data) {\n      if (typeof this?.helpers?.getBinaryDataBuffer === \"function\") {\n        const buf = await this.helpers.getBinaryDataBuffer(0, \"data\");\n        rawPayload = buf.toString(\"utf8\");\n      } else if (item.binary.data.data) {\n        rawPayload = Buffer.from(item.binary.data.data, \"base64\").toString(\"utf8\");\n      }\n    } else if (typeof item.json.rawBody === \"string\") {\n      rawPayload = item.json.rawBody;\n    } else {\n      rawPayload = JSON.stringify(body);\n    }\n    const expectedHex = crypto\n      .createHmac(\"sha256\", secret)\n      .update(`${tsHeader}.${rawPayload}`, \"utf8\")\n      .digest(\"hex\");\n    const expectedSig = `sha256=${expectedHex}`;\n    const providedSig = String(sigHeader).trim().toLowerCase();\n    const sigToCompare = providedSig.startsWith(\"sha256=\") ? providedSig : `sha256=${providedSig}`;\n\n    try {\n      const bufExp = Buffer.from(expectedSig, \"utf8\");\n      const bufProv = Buffer.from(sigToCompare, \"utf8\");\n      if (bufExp.length === bufProv.length && crypto.timingSafeEqual(bufExp, bufProv)) {\n        const staticData = $getWorkflowStaticData(\"global\");\n        if (!staticData.seenEvents || typeof staticData.seenEvents !== \"object\") {\n          staticData.seenEvents = {};\n        }\n        for (const [k, seenTs] of Object.entries(staticData.seenEvents)) {\n          if (typeof seenTs !== \"number\" || now - seenTs > 360) {\n            delete staticData.seenEvents[k];\n          }\n        }\n        const keys = Object.keys(staticData.seenEvents);\n        if (keys.length >= 2000) {\n          for (const oldKey of keys.slice(0, keys.length - 1500)) {\n            delete staticData.seenEvents[oldKey];\n          }\n        }\n        if (Object.prototype.hasOwnProperty.call(staticData.seenEvents, incomingEventId)) {\n          failureReason = \"REPLAY_DETECTED\";\n        } else {\n          staticData.seenEvents[incomingEventId] = now;\n          hmacValid = true;\n        }\n      } else {\n        failureReason = \"SIGNATURE_MISMATCH\";\n      }\n    } catch (err) {\n      failureReason = \"HMAC_ERROR: \" + err.message;\n    }\n  }\n}\n\nconst notifyOptIn = body.notify_via_whatsapp === true;\nconst rawPhone = String(body.whatsapp || body.phone || body.owner_phone || \"\").trim();\nconst waId = rawPhone.replace(/^\\+/, \"\");\nconst eventName = String(body.event || \"\").trim();\nconst isSupportedEvent = eventName === \"trial.retention_day5\";\n\nconst shouldNotify = Boolean(hmacValid && notifyOptIn && waId && isSupportedEvent);\n\n// Evaluación de ventana de servicio en hostelería (Europe/Madrid)\n// Horas pico: Comida 13:30-16:00 y Cena 20:30-23:30\nconst madridNow = DateTime.now().setZone(\"Europe/Madrid\");\nconst totalMins = madridNow.hour * 60 + madridNow.minute;\nconst inLunchPeak = totalMins >= (13 * 60 + 30) && totalMins < (16 * 60);\nconst inDinnerPeak = totalMins >= (20 * 60 + 30) && totalMins < (23 * 60 + 30);\nconst inPeakService = inLunchPeak || inDinnerPeak;\n\nconst disableWindow = String($env.SIMBIONTE_DISABLE_SERVICE_WINDOW || \"false\").toLowerCase() === \"true\" || body.bypass_service_window === true;\n\nlet shouldDefer = false;\nlet resumeAtIso = madridNow.toISO();\nlet windowPolicy = \"immediate\";\n\nif (shouldNotify && inPeakService && !disableWindow) {\n  shouldDefer = true;\n  windowPolicy = inLunchPeak ? \"deferred_after_lunch_1605\" : \"deferred_after_dinner_2335\";\n  const targetDt = inLunchPeak\n    ? madridNow.set({ hour: 16, minute: 5, second: 0, millisecond: 0 })\n    : madridNow.set({ hour: 23, minute: 35, second: 0, millisecond: 0 });\n  resumeAtIso = targetDt.toISO();\n}\n\nconst restaurantName = String(body.restaurant_name || \"Tu Restaurante\").trim();\nconst savingsNum = Number(body.detected_savings_eur ?? 0);\nconst savingsFormatted = Number.isFinite(savingsNum) ? savingsNum.toFixed(2) : \"0.00\";\nconst invoicesCount = Number(body.processed_invoices_count ?? 0);\nconst invoicesFormatted = Number.isFinite(invoicesCount) ? Math.max(0, Math.trunc(invoicesCount)) : 0;\n\nconst rawTargetUrl = String(body.annual_upgrade_url || `${frontendUrl}/pricing?cycle=annual&upgrade=1`).trim();\nconst targetUrl = (rawTargetUrl.startsWith(frontendUrl) && (rawTargetUrl === frontendUrl || rawTargetUrl.startsWith(frontendUrl + \"/\")))\n  ? rawTargetUrl\n  : `${frontendUrl}/pricing?cycle=annual&upgrade=1`;\n\nconst defaultCopy = `En 5 días detectamos ${savingsFormatted} € en desviaciones sobre tus ${invoicesFormatted} facturas. Pasado mañana se activa tu plan completo de 500 docs y exportaciones.\\n\\nSi quieres fijar un 20% de ahorro antes de la activación, puedes pasar al Plan Anual (1.428 € + IVA — Ahorro 20%, cobro Día 1).`;\nconst rawCopy = String(body.message || \"\").trim();\nconst bodyCopy = rawCopy\n  ? `${rawCopy}\\n\\n💡 Upgrade voluntario: Plan Anual (1.428 € + IVA — Ahorro 20%, cobro Día 1).`\n  : defaultCopy;\n\nconst bodyText = `*${restaurantName}* · Despliegue y Auditoría Inicial\\n\\n${bodyCopy}`.slice(0, 1024);\n\nlet whatsappPayload;\nif (body.use_template === true && body.template_name) {\n  whatsappPayload = {\n    messaging_product: \"whatsapp\",\n    to: waId,\n    type: \"template\",\n    template: {\n      name: String(body.template_name),\n      language: { code: String(body.template_lang || \"es\") },\n      components: Array.isArray(body.template_components) ? body.template_components : []\n    }\n  };\n} else {\n  whatsappPayload = {\n    messaging_product: \"whatsapp\",\n    recipient_type: \"individual\",\n    to: waId,\n    type: \"interactive\",\n    interactive: {\n      type: \"cta_url\",\n      header: {\n        type: \"text\",\n        text: \"📊 Auditoría Inicial: Día 5 de 7\"\n      },\n      body: {\n        text: bodyText\n      },\n      footer: {\n        text: \"Plan Anual: 1.428 € + IVA (Ahorro 20%)\"\n      },\n      action: {\n        name: \"cta_url\",\n        parameters: {\n          display_text: \"Cambiar a Anual (-20%)\",\n          url: targetUrl\n        }\n      }\n    }\n  };\n}\n\nreturn [\n  {\n    json: {\n      hmac_valid: hmacValid,\n      failure_reason: failureReason,\n      event_id: incomingEventId,\n      should_notify: shouldNotify,\n      should_defer: shouldDefer,\n      resume_at_iso: resumeAtIso,\n      window_policy: windowPolicy,\n      wa_id: waId,\n      whatsapp_payload: whatsappPayload\n    }\n  }\n];\n})();"
+      },
+      "name": "Verify HMAC, Anti-Replay & Service Window",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        300
+      ],
+      "notesInFlow": true,
+      "notes": "Valida HMAC-SHA256 fail-closed, anti-replay por event_id y ventana hostelería 13:30-16:00 / 20:30-23:30 Europe/Madrid"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{$json.hmac_valid}}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "name": "Is HMAC Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        680,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"error\":\"invalid_signature\",\"reason\":\"{{$json.failure_reason}}\"}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "name": "Respond Unauthorized 401",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        920,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"status\":\"accepted\",\"window_policy\":\"{{$json.window_policy}}\"}",
+        "options": {
+          "responseCode": 202
+        }
+      },
+      "name": "Respond Accepted 202",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        920,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{$json.should_notify}}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "name": "Should Notify via WhatsApp?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        1160,
+        220
+      ],
+      "notesInFlow": true,
+      "notes": "Verifica notify_via_whatsapp == true y teléfono E.164 válido"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{$json.should_defer}}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "name": "In Peak Service Window? (Defer to Valley)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        1400,
+        220
+      ],
+      "notesInFlow": true,
+      "notes": "Difiere el envío si cae en franja 13:30-16:00 o 20:30-23:30 Europe/Madrid"
+    },
+    {
+      "parameters": {
+        "resume": "specificTime",
+        "dateTime": "={{$json.resume_at_iso}}"
+      },
+      "name": "Wait Until Service Valley Window",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1,
+      "position": [
+        1660,
+        120
+      ],
+      "notesInFlow": true,
+      "notes": "Pausa hasta el cierre del servicio pico (16:05 o 23:35 Europe/Madrid)"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v20.0/{{$env.WHATSAPP_PHONE_NUMBER_ID}}/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{$env.WHATSAPP_ACCESS_TOKEN}}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{JSON.stringify($json.whatsapp_payload)}}",
+        "options": {}
+      },
+      "name": "Send Trial Retention WhatsApp (Annual Upgrade CTA)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        1940,
+        240
+      ],
+      "notesInFlow": true,
+      "notes": "Envía mensaje interactivo WhatsApp con CTA de upgrade voluntario a Plan Anual (1.428 € + IVA — Ahorro 20%)"
+    }
+  ],
+  "connections": {
+    "Webhook Trial Retention (Django)": {
+      "main": [
+        [
+          {
+            "node": "Verify HMAC, Anti-Replay & Service Window",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify HMAC, Anti-Replay & Service Window": {
+      "main": [
+        [
+          {
+            "node": "Is HMAC Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is HMAC Valid?": {
+      "main": [
+        [
+          {
+            "node": "Respond Accepted 202",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Unauthorized 401",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Respond Accepted 202": {
+      "main": [
+        [
+          {
+            "node": "Should Notify via WhatsApp?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Should Notify via WhatsApp?": {
+      "main": [
+        [
+          {
+            "node": "In Peak Service Window? (Defer to Valley)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "In Peak Service Window? (Defer to Valley)": {
+      "main": [
+        [
+          {
+            "node": "Wait Until Service Valley Window",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send Trial Retention WhatsApp (Annual Upgrade CTA)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait Until Service Valley Window": {
+      "main": [
+        [
+          {
+            "node": "Send Trial Retention WhatsApp (Annual Upgrade CTA)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Madrid",
+    "saveDataSuccessExecution": "none"
+  }
+}

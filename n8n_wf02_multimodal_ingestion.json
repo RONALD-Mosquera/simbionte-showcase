@@ -1,0 +1,548 @@
+{
+  "name": "Simbionte WF-02 - Ingesta Multimodal Omnicanal (Facturas)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "simbionte-wf02-multimodal",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "name": "Webhook WF-02 Multimodal",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [
+        200,
+        300
+      ],
+      "webhookId": "simbionte-wf02-multimodal-webhook",
+      "notesInFlow": true,
+      "notes": "Recibe eventos image/document desde WF-01 firmados con HMAC-SHA256"
+    },
+    {
+      "parameters": {
+        "language": "javaScript",
+        "jsCode": "const crypto = require(\"crypto\");\n\nconst EVENT_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;\nconst MEDIA_ID_RE = /^[A-Za-z0-9_-]{4,128}$/;\n\nreturn (async () => {\nconst item = $input.first();\nconst headers = item.json.headers || {};\nconst body = item.json.body || {};\n\nconst secret = String($env.N8N_WEBHOOK_HMAC_SECRET || \"\").trim();\nconst tsHeader = headers[\"x-simbionte-timestamp\"] || headers[\"X-Simbionte-Timestamp\"];\nconst sigHeader = headers[\"x-simbionte-signature\"] || headers[\"X-Simbionte-Signature\"];\nconst incomingEventId = String(headers[\"x-simbionte-event-id\"] || headers[\"X-Simbionte-Event-Id\"] || \"\").trim();\n\nlet isValid = false;\nlet failureReason = \"\";\n\nif (!secret) {\n  failureReason = \"MISSING_ENV_SECRET\";\n} else if (!tsHeader || !sigHeader || !incomingEventId) {\n  failureReason = \"MISSING_SECURITY_HEADERS\";\n} else if (!EVENT_ID_RE.test(incomingEventId)) {\n  failureReason = \"INVALID_EVENT_ID_FORMAT\";\n} else {\n  const reqTime = parseInt(String(tsHeader), 10);\n  const now = Math.floor(Date.now() / 1000);\n  if (isNaN(reqTime) || Math.abs(now - reqTime) > 300) {\n    failureReason = \"TIMESTAMP_OUT_OF_BOUNDS\";\n  } else {\n    let rawPayload = null;\n    if (item.binary?.data) {\n      if (typeof this?.helpers?.getBinaryDataBuffer === \"function\") {\n        const buf = await this.helpers.getBinaryDataBuffer(0, \"data\");\n        rawPayload = buf.toString(\"utf8\");\n      } else if (item.binary.data.data) {\n        rawPayload = Buffer.from(item.binary.data.data, \"base64\").toString(\"utf8\");\n      }\n    } else if (typeof item.json.rawBody === \"string\") {\n      rawPayload = item.json.rawBody;\n    } else {\n      rawPayload = JSON.stringify(body);\n    }\n    const expectedHex = crypto\n      .createHmac(\"sha256\", secret)\n      .update(`${tsHeader}.${rawPayload}`, \"utf8\")\n      .digest(\"hex\");\n    const expectedSig = `sha256=${expectedHex}`;\n    const providedSig = String(sigHeader).trim().toLowerCase();\n    const sigToCompare = providedSig.startsWith(\"sha256=\") ? providedSig : `sha256=${providedSig}`;\n\n    try {\n      const bufExp = Buffer.from(expectedSig, \"utf8\");\n      const bufProv = Buffer.from(sigToCompare, \"utf8\");\n      if (bufExp.length === bufProv.length && crypto.timingSafeEqual(bufExp, bufProv)) {\n        const staticData = $getWorkflowStaticData(\"global\");\n        if (!staticData.seenEvents || typeof staticData.seenEvents !== \"object\") {\n          staticData.seenEvents = {};\n        }\n        for (const [k, seenTs] of Object.entries(staticData.seenEvents)) {\n          if (typeof seenTs !== \"number\" || now - seenTs > 360) {\n            delete staticData.seenEvents[k];\n          }\n        }\n        const keys = Object.keys(staticData.seenEvents);\n        if (keys.length >= 2000) {\n          for (const oldKey of keys.slice(0, keys.length - 1500)) {\n            delete staticData.seenEvents[oldKey];\n          }\n        }\n        if (Object.prototype.hasOwnProperty.call(staticData.seenEvents, incomingEventId)) {\n          failureReason = \"REPLAY_DETECTED\";\n        } else {\n          staticData.seenEvents[incomingEventId] = now;\n          isValid = true;\n        }\n      } else {\n        failureReason = \"SIGNATURE_MISMATCH\";\n      }\n    } catch (err) {\n      failureReason = \"HMAC_ERROR: \" + err.message;\n    }\n  }\n}\n\nconst waId = String(body.wa_id || \"\").trim();\nconst phoneE164 = String(body.phone_e164 || (waId ? `+${waId}` : \"\")).trim();\nconst rawMediaId = String(body.media_id || \"\").trim();\nconst mediaIdValid = MEDIA_ID_RE.test(rawMediaId);\n\nreturn [\n  {\n    json: {\n      valid: isValid,\n      failure_reason: failureReason,\n      event_id: incomingEventId,\n      wa_id: waId,\n      phone_e164: phoneE164,\n      message_id: String(body.message_id || \"\"),\n      type: String(body.type || \"document\"),\n      media_id: mediaIdValid ? rawMediaId : \"\",\n      media_id_valid: mediaIdValid,\n      mime_type: String(body.mime_type || \"\"),\n      filename: body.filename ? String(body.filename) : null,\n      caption: String(body.caption || \"\")\n    }\n  }\n];\n})();"
+      },
+      "name": "Verify Internal HMAC (Fail-Closed)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        300
+      ],
+      "notesInFlow": true,
+      "notes": "Verifica HMAC, X-Simbionte-Event-Id, ventana <= 300s y anti-replay TTL 360s con timingSafeEqual"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{$json.valid}}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "name": "Is Internal HMAC Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        680,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"error\":\"invalid_signature_or_replay\",\"reason\":\"{{$json.failure_reason}}\"}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "name": "Respond Unauthorized 401",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        920,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"status\":\"accepted\",\"event_id\":\"{{$json.event_id}}\"}",
+        "options": {
+          "responseCode": 202
+        }
+      },
+      "name": "Respond Accepted 202",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        920,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{$json.media_id_valid}}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "name": "Is Media ID Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        1140,
+        240
+      ],
+      "notesInFlow": true,
+      "notes": "Bloquea SSRF/path-traversal validando media_id contra ^[A-Za-z0-9_-]{4,128}$"
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=https://graph.facebook.com/v20.0/{{$json.media_id}}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{$env.WHATSAPP_ACCESS_TOKEN}}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 5000
+        }
+      },
+      "name": "Get Media URL (Meta Graph v20.0)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        1400,
+        320
+      ],
+      "notesInFlow": true,
+      "notes": "Obtiene URL temporal de descarga desde Meta Graph API v20.0"
+    },
+    {
+      "parameters": {
+        "language": "javaScript",
+        "jsCode": "const { URL } = require(\"url\");\n\nconst item = $input.first();\nconst rawUrl = String(item.json.url || \"\").trim();\nlet urlValid = false;\nlet safeUrl = \"\";\nlet ssrfReason = \"\";\n\ntry {\n  const parsed = new URL(rawUrl);\n  const host = parsed.hostname.toLowerCase();\n  const allowedExact = host === \"lookaside.fbsbx.com\" || host === \"graph.facebook.com\";\n  const allowedWildcard =\n    host.endsWith(\".fbsbx.com\") ||\n    host.endsWith(\".fbcdn.net\") ||\n    host.endsWith(\".whatsapp.net\");\n  if (parsed.protocol === \"https:\" && (allowedExact || allowedWildcard) && !parsed.username && !parsed.password) {\n    urlValid = true;\n    safeUrl = parsed.toString();\n  } else {\n    ssrfReason = \"SSRF_DISALLOWED_PROTOCOL_OR_HOST\";\n  }\n} catch (err) {\n  ssrfReason = \"INVALID_MEDIA_URL\";\n}\n\nreturn [\n  {\n    json: {\n      ...item.json,\n      url_valid: urlValid,\n      safe_url: safeUrl,\n      ssrf_reason: ssrfReason\n    }\n  }\n];"
+      },
+      "name": "Validate Media URL (Anti-SSRF)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1620,
+        320
+      ],
+      "notesInFlow": true,
+      "notes": "Allowlist anti-SSRF HTTPS antes de enviar WHATSAPP_ACCESS_TOKEN"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{$json.url_valid}}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "name": "Is Media Download URL Safe?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        1840,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "language": "javaScript",
+        "jsCode": "const item = $input.first().json;\nconst metaCtx = $node[\"Verify Internal HMAC (Fail-Closed)\"].json;\n\nreturn [\n  {\n    json: {\n      outcome: \"unsafe_media_url\",\n      status_code: 400,\n      event_id: metaCtx.event_id,\n      wa_id: metaCtx.wa_id,\n      ssrf_reason: item.ssrf_reason || \"SSRF_BLOCKED\",\n      whatsapp_payload: {\n        messaging_product: \"whatsapp\",\n        to: metaCtx.wa_id,\n        type: \"text\",\n        text: {\n          body: \"⚠️ No pudimos descargar tu documento porque el enlace multimedia devuelto por WhatsApp no es seguro o ha expirado. Reenvía la factura, por favor.\"\n        }\n      }\n    }\n  }\n];"
+      },
+      "name": "Build Unsafe Media URL Notification",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2060,
+        520
+      ],
+      "notesInFlow": true,
+      "notes": "Maneja rama falsa de URL multimedia insegura sin realizar descarga SSRF"
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{$json.safe_url}}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{$env.WHATSAPP_ACCESS_TOKEN}}"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "file"
+            }
+          },
+          "timeout": 15000
+        }
+      },
+      "name": "Download Media Binary (Meta)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        2060,
+        320
+      ],
+      "notesInFlow": true,
+      "notes": "Descarga el archivo binario (PDF/JPG/PNG/WEBP) desde URL validada de Meta CDN"
+    },
+    {
+      "parameters": {
+        "language": "javaScript",
+        "jsCode": "const crypto = require(\"crypto\");\n\nreturn (async () => {\nconst item = $input.first();\nconst metaCtx = $node[\"Verify Internal HMAC (Fail-Closed)\"].json;\nconst mediaInfo = $node[\"Get Media URL (Meta Graph v20.0)\"].json || {};\n\nconst secret = String($env.N8N_WEBHOOK_HMAC_SECRET || \"\").trim();\nconst backendUrl = String($env.SIMBIONTE_BACKEND_URL || \"\").replace(/\\/+$/, \"\");\nconst frontendUrl = String($env.SIMBIONTE_FRONTEND_URL || \"https://app.simbionte.net\").replace(/\\/+$/, \"\");\n\nif (!secret || !backendUrl) {\n  throw new Error(\"N8N_WEBHOOK_HMAC_SECRET and SIMBIONTE_BACKEND_URL are required\");\n}\n\nlet fileBuffer;\nif (typeof this?.helpers?.getBinaryDataBuffer === \"function\") {\n  fileBuffer = await this.helpers.getBinaryDataBuffer(0, \"data\");\n} else if (item.binary?.data?.data) {\n  fileBuffer = Buffer.from(item.binary.data.data, \"base64\");\n} else {\n  fileBuffer = Buffer.alloc(0);\n}\n\nconst mimeType = String(mediaInfo.mime_type || metaCtx.mime_type || item.binary?.data?.mimeType || \"application/octet-stream\");\nconst extMap = {\n  \"application/pdf\": \".pdf\",\n  \"image/jpeg\": \".jpg\",\n  \"image/jpg\": \".jpg\",\n  \"image/png\": \".png\",\n  \"image/webp\": \".webp\"\n};\nconst fallbackExt = extMap[mimeType.split(\";\")[0].trim().toLowerCase()] || \".bin\";\nconst filename = metaCtx.filename || item.binary?.data?.fileName || `whatsapp_${metaCtx.media_id}${fallbackExt}`;\nconst normalizedMime = mimeType.split(\";\")[0].trim().toLowerCase();\nconst isSpreadsheet =\n  /\\.(csv|xlsx|xls)$/i.test(filename) ||\n  [\n    \"text/csv\",\n    \"application/csv\",\n    \"application/vnd.ms-excel\",\n    \"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\"\n  ].includes(normalizedMime);\n\nif (isSpreadsheet) {\n  return [\n    {\n      json: {\n        outcome: \"format_error\",\n        status_code: 415,\n        event_id: metaCtx.event_id,\n        wa_id: metaCtx.wa_id,\n        whatsapp_payload: {\n          messaging_product: \"whatsapp\",\n          to: metaCtx.wa_id,\n          type: \"text\",\n          text: {\n            body: `⚠️ Los archivos CSV o Excel (${filename}) no se procesan por WhatsApp.\\n\\nLos cuadrantes CSV/XLSX se suben en ${frontendUrl}/efficiency. Por WhatsApp solo aceptamos facturas en PDF, JPG, PNG o WEBP de hasta 15 MB.`\n          }\n        }\n      }\n    }\n  ];\n}\n\nconst eventId = metaCtx.event_id;\nconst ts = String(Math.floor(Date.now() / 1000));\nconst payload = {\n  event_id: eventId,\n  phone: metaCtx.phone_e164,\n  wa_id: metaCtx.wa_id,\n  message_id: metaCtx.message_id,\n  media_id: metaCtx.media_id,\n  mime_type: mimeType,\n  content_type: normalizedMime,\n  filename,\n  caption: metaCtx.caption,\n  file_size: fileBuffer.length,\n  file_base64: fileBuffer.toString(\"base64\")\n};\n\nconst rawBody = JSON.stringify(payload);\nconst signature = \"sha256=\" + crypto\n  .createHmac(\"sha256\", secret)\n  .update(`${ts}.${rawBody}`, \"utf8\")\n  .digest(\"hex\");\n\nconst parseRespBody = (raw) => {\n  if (typeof raw === \"string\" && raw.trim()) {\n    try {\n      return JSON.parse(raw);\n    } catch (_) {\n      return { detail: raw };\n    }\n  }\n  return raw && typeof raw === \"object\" ? raw : {};\n};\n\nlet statusCode = 500;\nlet respBody = {};\nlet transportError = \"\";\n\ntry {\n  const res = await $helpers.httpRequest({\n    method: \"POST\",\n    url: `${backendUrl}/api/v1/finance/invoices/whatsapp-upload/`,\n    headers: {\n      \"Content-Type\": \"application/json\",\n      \"X-Simbionte-Timestamp\": ts,\n      \"X-Simbionte-Event-Id\": eventId,\n      \"X-Simbionte-Signature\": signature\n    },\n    body: rawBody,\n    json: false,\n    ignoreHttpStatusErrors: true,\n    returnFullResponse: true,\n    timeout: 15000\n  });\n  statusCode = Number(res.statusCode || res.status || 500);\n  respBody = parseRespBody(res.body ?? res.data);\n} catch (err) {\n  statusCode = Number(err.statusCode || err.response?.status || err.response?.statusCode || 502);\n  transportError = String(err.message || \"Error de red\");\n  respBody = parseRespBody(err.response?.data || err.response?.body);\n}\n\nlet outcome = \"error\";\nlet whatsappPayload;\n\nif (statusCode === 200 && respBody.duplicate === true) {\n  outcome = \"duplicate\";\n  const docId = respBody.invoice_id || respBody.duplicate_of_id || respBody.id || eventId.slice(0, 8);\n  whatsappPayload = {\n    messaging_product: \"whatsapp\",\n    to: metaCtx.wa_id,\n    type: \"text\",\n    text: {\n      body: `ℹ️ Esta factura (${filename}) ya había sido recibida anteriormente (Ref: ${docId}). No la hemos vuelto a contabilizar ni descontado de tu cuota.`\n    }\n  };\n} else if (statusCode === 202 || statusCode === 200 || statusCode === 201) {\n  outcome = \"accepted\";\n  const docId = respBody.invoice_id || respBody.id || eventId.slice(0, 8);\n  whatsappPayload = {\n    messaging_product: \"whatsapp\",\n    to: metaCtx.wa_id,\n    type: \"text\",\n    text: {\n      body: `✅ Documento aceptado en Simbionte (Ref: ${docId}).\\n\\nEstamos ejecutando la auditoría OCR, verificación de NIF/CIF y precios unitarios en segundo plano. Te avisaremos si detectamos sobrecostes o alertas.`\n    }\n  };\n} else if (statusCode === 402) {\n  outcome = \"quota_exceeded\";\n  const used = respBody.usage?.used ?? respBody.used;\n  const limit = respBody.usage?.limit ?? respBody.limit;\n  const quotaLabel = used != null && limit != null ? `${used}/${limit} facturas/mes` : \"tu cupo mensual\";\n  const detailText = String(respBody.detail || \"\").trim() || `Has alcanzado tu cuota Fair Use (${quotaLabel} en Simbionte). Revisa tu consumo o amplía tu plan desde Configuración.`;\n  const upgradeUrl = String(respBody.upgrade?.cta_url || \"\").trim() || `${frontendUrl}/config`;\n  const ctaLabel = String(respBody.upgrade?.cta_label || \"Ver mi plan\").trim().slice(0, 20);\n  whatsappPayload = {\n    messaging_product: \"whatsapp\",\n    recipient_type: \"individual\",\n    to: metaCtx.wa_id,\n    type: \"interactive\",\n    interactive: {\n      type: \"cta_url\",\n      header: {\n        type: \"text\",\n        text: \"Límite Fair Use Alcanzado\"\n      },\n      body: {\n        text: detailText.slice(0, 1024)\n      },\n      footer: {\n        text: \"Simbionte Operaciones · Fair Use\"\n      },\n      action: {\n        name: \"cta_url\",\n        parameters: {\n          display_text: ctaLabel,\n          url: upgradeUrl\n        }\n      }\n    }\n  };\n} else if (statusCode === 400 || statusCode === 415 || statusCode === 422) {\n  outcome = \"format_error\";\n  const fileErr = Array.isArray(respBody.file) ? respBody.file[0] : respBody.file;\n  const detail = fileErr || respBody.detail || respBody.error || \"El archivo no coincide con los formatos permitidos o falló la validación de Magic Bytes.\";\n  whatsappPayload = {\n    messaging_product: \"whatsapp\",\n    to: metaCtx.wa_id,\n    type: \"text\",\n    text: {\n      body: `⚠️ No pudimos validar la factura (${filename}).\\n\\nMotivo: ${detail}\\n\\nFormatos soportados: PDF, JPG, PNG o WEBP de hasta 15 MB.`\n    }\n  };\n} else if (statusCode === 403 || statusCode === 404) {\n  outcome = \"error\";\n  const detail = String(respBody.error || respBody.detail || \"\").trim();\n  whatsappPayload = {\n    messaging_product: \"whatsapp\",\n    to: metaCtx.wa_id,\n    type: \"text\",\n    text: {\n      body: detail || \"🔒 Tu número de WhatsApp no está vinculado a un restaurante activo en Simbionte o carece de permisos para subir documentos. Revisa tu perfil en la app.\"\n    }\n  };\n} else {\n  outcome = \"error\";\n  whatsappPayload = {\n    messaging_product: \"whatsapp\",\n    to: metaCtx.wa_id,\n    type: \"text\",\n    text: {\n      body: `⚠️ Error temporal al procesar tu documento (${statusCode}). Por favor, reintenta en unos segundos.${transportError ? \"\" : \"\"}`\n    }\n  };\n}\n\nreturn [\n  {\n    json: {\n      outcome,\n      status_code: statusCode,\n      event_id: eventId,\n      wa_id: metaCtx.wa_id,\n      whatsapp_payload: whatsappPayload\n    }\n  }\n];\n})();"
+      },
+      "name": "Sign HMAC & POST to Django (/whatsapp-upload/)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2300,
+        320
+      ],
+      "notesInFlow": true,
+      "notes": "Propaga X-Simbionte-Event-Id, firma HMAC-SHA256 y clasifica 202/402/400-415 (minimizando retencion)"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{$json.outcome}}",
+              "operation": "equals",
+              "value2": "accepted"
+            }
+          ]
+        }
+      },
+      "name": "Is 202 Accepted?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        2560,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v20.0/{{$env.WHATSAPP_PHONE_NUMBER_ID}}/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{$env.WHATSAPP_ACCESS_TOKEN}}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{JSON.stringify($json.whatsapp_payload)}}",
+        "options": {}
+      },
+      "name": "WhatsApp Feedback - 202 Accepted",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        2840,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{$json.outcome}}",
+              "operation": "equals",
+              "value2": "quota_exceeded"
+            }
+          ]
+        }
+      },
+      "name": "Is 402 Fair Use Quota?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        2840,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v20.0/{{$env.WHATSAPP_PHONE_NUMBER_ID}}/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{$env.WHATSAPP_ACCESS_TOKEN}}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{JSON.stringify($json.whatsapp_payload)}}",
+        "options": {}
+      },
+      "name": "WhatsApp Feedback - 402 Fair Use Nudge",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        3120,
+        340
+      ],
+      "notesInFlow": true,
+      "notes": "Envia boton interactivo CTA de cuota Fair Use al superar el limite mensual configurado"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v20.0/{{$env.WHATSAPP_PHONE_NUMBER_ID}}/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{$env.WHATSAPP_ACCESS_TOKEN}}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{JSON.stringify($json.whatsapp_payload)}}",
+        "options": {}
+      },
+      "name": "WhatsApp Feedback - Format / Magic Bytes Error",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        3120,
+        520
+      ],
+      "notesInFlow": true,
+      "notes": "Notifica errores de formato, Magic Bytes o autenticacion por WhatsApp"
+    }
+  ],
+  "connections": {
+    "Webhook WF-02 Multimodal": {
+      "main": [
+        [
+          {
+            "node": "Verify Internal HMAC (Fail-Closed)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Internal HMAC (Fail-Closed)": {
+      "main": [
+        [
+          {
+            "node": "Is Internal HMAC Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Internal HMAC Valid?": {
+      "main": [
+        [
+          {
+            "node": "Respond Accepted 202",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Unauthorized 401",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Respond Accepted 202": {
+      "main": [
+        [
+          {
+            "node": "Is Media ID Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Media ID Valid?": {
+      "main": [
+        [
+          {
+            "node": "Get Media URL (Meta Graph v20.0)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Get Media URL (Meta Graph v20.0)": {
+      "main": [
+        [
+          {
+            "node": "Validate Media URL (Anti-SSRF)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Media URL (Anti-SSRF)": {
+      "main": [
+        [
+          {
+            "node": "Is Media Download URL Safe?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Media Download URL Safe?": {
+      "main": [
+        [
+          {
+            "node": "Download Media Binary (Meta)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Unsafe Media URL Notification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Unsafe Media URL Notification": {
+      "main": [
+        [
+          {
+            "node": "WhatsApp Feedback - Format / Magic Bytes Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download Media Binary (Meta)": {
+      "main": [
+        [
+          {
+            "node": "Sign HMAC & POST to Django (/whatsapp-upload/)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign HMAC & POST to Django (/whatsapp-upload/)": {
+      "main": [
+        [
+          {
+            "node": "Is 202 Accepted?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is 202 Accepted?": {
+      "main": [
+        [
+          {
+            "node": "WhatsApp Feedback - 202 Accepted",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Is 402 Fair Use Quota?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is 402 Fair Use Quota?": {
+      "main": [
+        [
+          {
+            "node": "WhatsApp Feedback - 402 Fair Use Nudge",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "WhatsApp Feedback - Format / Magic Bytes Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Madrid",
+    "saveDataSuccessExecution": "none"
+  }
+}

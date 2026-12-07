@@ -1,0 +1,5 @@
+Nombre_Empleado,Rol,Coste_Hora_Eur,Inicio_Turno_1,Fin_Turno_1,Inicio_Turno_2,Fin_Turno_2
+Carlos Sanchez,Cocina,12.50,12:00,16:00,20:00,24:00
+Ana Martinez,Sala,10.00,13:00,17:00,20:00,24:00
+Luis Gomez,Barra,11.00,18:00,02:00,,
+Sofia Ruiz,Encargada,14.00,09:00,17:00,,

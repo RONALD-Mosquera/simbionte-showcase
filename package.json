@@ -1,0 +1,14 @@
+{
+  "name": "simbionte-monorepo",
+  "version": "1.0.0",
+  "scripts": {
+    "dev:all": "concurrently -n \"APP,SANDBOX,LANDING,ADMIN\" -c \"cyan,magenta,green,yellow\" \"npm run dev:app\" \"npm run dev:sandbox\" \"npm run dev:landing\" \"npm run dev:admin\"",
+    "dev:app": "cd frontend && npm run dev -- -p 3000",
+    "dev:sandbox": "cd frontend-sandbox && npm run dev -- -p 3001",
+    "dev:landing": "cd frontend-landing && npm run dev -- -p 3002",
+    "dev:admin": "cd frontend-admin && npm run dev -- -p 3003"
+  },
+  "dependencies": {
+    "concurrently": "^8.2.2"
+  }
+}
