@@ -28,14 +28,17 @@ from ai_core.services.token_budget import (
 
 
 def _big_section(name: str, tokens: int, priority: int = 0, kind: str = "dynamic") -> ContextSection:
-    """Sección de aproximadamente ``tokens`` tokens (4 caracteres ≈ 1 token).
+    """Sección con al menos ``tokens`` tokens reales (compatible con tiktoken y heurística).
 
-    El contenido incluye el nombre como marcador para poder verificar QUÉ sección
-    sobrevivió al recorte, no solo cuántos tokens quedaron.
+    Incluye el marcador del nombre (y ``xxxx`` para NoTruncationTests) sin colapsar
+    bajo codificación BPE de caracteres repetidos.
     """
-    marker = f"[{name}]"
-    filler = "x" * max(0, tokens * 4 - len(marker))
-    return ContextSection(name=name, content=marker + filler, kind=kind, priority=priority)
+    from ai_core.services.token_engine import count_tokens_local
+
+    text = f"[{name}] xxxx " + ("dato " * max(1, tokens))
+    while count_tokens_local(text).tokens < tokens:
+        text += "dato " * 32
+    return ContextSection(name=name, content=text, kind=kind, priority=priority)
 
 
 class TokenBudgetConstantsTests(SimpleTestCase):
@@ -234,7 +237,7 @@ class HardFailureTests(SimpleTestCase):
 
         with self.assertRaises(TokenBudgetExceeded):
             manager.enforce_token_ceiling(
-                system_prompt="y" * (2_000 * 4),  # ~2.000 tokens
+                system_prompt="dato " * 2_000,  # ~2.000 tokens reales
                 context=[],
                 user_prompt="q",
                 model="deepseek-flash",

@@ -37,6 +37,16 @@ from ai_core.services.caching_service import (
 from users.models import CustomUser, Restaurant
 
 
+def _token_prefix(min_tokens: int) -> str:
+    """Texto con al menos ``min_tokens`` reales tanto bajo tiktoken como bajo heurística."""
+    from ai_core.services.token_engine import count_tokens_local
+
+    text = "dato " * min_tokens
+    while count_tokens_local(text).tokens < min_tokens:
+        text += "dato " * 128
+    return text
+
+
 class DeepSeekAutomaticCachingTests(TestCase):
     """DeepSeek no tiene API de caché: la política no debe inventarse una."""
 
@@ -46,7 +56,7 @@ class DeepSeekAutomaticCachingTests(TestCase):
     def test_prepare_never_creates_a_cache_object(self):
         handle = self.policy.prepare(
             model="deepseek-flash",
-            prefix="x" * (5_000 * 4),
+            prefix=_token_prefix(5_000),
             scope="tenant_profile",
             restaurant_id=1,
             rules_version="1.0.0",
@@ -58,7 +68,7 @@ class DeepSeekAutomaticCachingTests(TestCase):
 
     def test_prepare_makes_no_network_call(self):
         with patch("requests.Session.post") as mock_post, patch("requests.request") as mock_request:
-            self.policy.prepare("deepseek-flash", "x" * 4_000, restaurant_id=1, rules_version="1.0.0")
+            self.policy.prepare("deepseek-flash", _token_prefix(1_000), restaurant_id=1, rules_version="1.0.0")
 
         mock_post.assert_not_called()
         mock_request.assert_not_called()
@@ -134,7 +144,7 @@ class GeminiExplicitCachingTests(TestCase):
         self.fake_client.caches.create.assert_not_called()
 
     def test_large_prefix_creates_a_cache_with_the_correct_sdk_method(self):
-        prefix = "x" * ((GEMINI_MIN_CACHE_TOKENS + 500) * 4)
+        prefix = _token_prefix(GEMINI_MIN_CACHE_TOKENS + 500)
 
         handle = self.policy.prepare(
             model="gemini-3.1-pro-preview",
@@ -150,7 +160,7 @@ class GeminiExplicitCachingTests(TestCase):
     def test_uses_caches_attribute_not_cached_contents(self):
         """El plan original especificaba ``client.cached_contents.create``, que NO
         existe en google-genai 0.3.0. Debe usarse ``client.caches.create``."""
-        prefix = "x" * ((GEMINI_MIN_CACHE_TOKENS + 500) * 4)
+        prefix = _token_prefix(GEMINI_MIN_CACHE_TOKENS + 500)
         self.policy.prepare("gemini-3.1-pro-preview", prefix, restaurant_id=self.restaurant.pk, rules_version="1.0.0")
 
         self.fake_client.caches.create.assert_called_once()
@@ -173,7 +183,7 @@ class GeminiExplicitCachingTests(TestCase):
         self.assertTrue(hasattr(client.caches, "create"))
 
     def test_existing_valid_cache_is_reused(self):
-        prefix = "x" * ((GEMINI_MIN_CACHE_TOKENS + 500) * 4)
+        prefix = _token_prefix(GEMINI_MIN_CACHE_TOKENS + 500)
 
         first = self.policy.prepare("gemini-3.1-pro-preview", prefix, restaurant_id=self.restaurant.pk, rules_version="1.0.0")
         second = self.policy.prepare("gemini-3.1-pro-preview", prefix, restaurant_id=self.restaurant.pk, rules_version="1.0.0")
@@ -185,7 +195,7 @@ class GeminiExplicitCachingTests(TestCase):
     def test_changing_rules_version_invalidates_the_previous_cache(self):
         """Un TTL no es una política de invalidación: al cambiar la versión hay que
         borrar el objeto anterior o se sirve contenido obsoleto y se paga almacenamiento."""
-        prefix = "x" * ((GEMINI_MIN_CACHE_TOKENS + 500) * 4)
+        prefix = _token_prefix(GEMINI_MIN_CACHE_TOKENS + 500)
 
         self.policy.prepare("gemini-3.1-pro-preview", prefix, restaurant_id=self.restaurant.pk, rules_version="1.0.0")
         self.policy.prepare("gemini-3.1-pro-preview", prefix, restaurant_id=self.restaurant.pk, rules_version="2.0.0")
@@ -219,7 +229,7 @@ class GeminiExplicitCachingTests(TestCase):
         self.fake_client.caches.delete.assert_called_once()
 
     def test_expired_cache_is_not_reused(self):
-        prefix = "x" * ((GEMINI_MIN_CACHE_TOKENS + 500) * 4)
+        prefix = _token_prefix(GEMINI_MIN_CACHE_TOKENS + 500)
         self.policy.prepare("gemini-3.1-pro-preview", prefix, restaurant_id=self.restaurant.pk, rules_version="1.0.0")
         CachedContentRecord.objects.update(expires_at=timezone.now() - timedelta(minutes=1))
 
@@ -229,7 +239,7 @@ class GeminiExplicitCachingTests(TestCase):
 
     def test_provider_failure_degrades_to_implicit_without_raising(self):
         self.fake_client.caches.create.side_effect = RuntimeError("cuota agotada")
-        prefix = "x" * ((GEMINI_MIN_CACHE_TOKENS + 500) * 4)
+        prefix = _token_prefix(GEMINI_MIN_CACHE_TOKENS + 500)
 
         handle = self.policy.prepare("gemini-3.1-pro-preview", prefix, restaurant_id=self.restaurant.pk, rules_version="1.0.0")
 
@@ -238,7 +248,7 @@ class GeminiExplicitCachingTests(TestCase):
 
     def test_missing_api_key_degrades_to_implicit(self):
         policy = GeminiCachePolicy(client_factory=lambda: None)
-        prefix = "x" * ((GEMINI_MIN_CACHE_TOKENS + 500) * 4)
+        prefix = _token_prefix(GEMINI_MIN_CACHE_TOKENS + 500)
 
         handle = policy.prepare("gemini-3.1-pro-preview", prefix, restaurant_id=self.restaurant.pk, rules_version="1.0.0")
 

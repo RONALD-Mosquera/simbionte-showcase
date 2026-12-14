@@ -721,7 +721,7 @@ class Sec08HardeningTests(TestCase):
 
     def test_gemini_cache_policy_rejects_tenant_profile_without_restaurant_id(self):
         policy = GeminiCachePolicy(client_factory=lambda: MagicMock())
-        prefix = "x" * ((GEMINI_MIN_CACHE_TOKENS + 100) * 4)
+        prefix = "dato " * (GEMINI_MIN_CACHE_TOKENS + 200)
 
         for invalid_id in (None, 0, -1):
             with self.assertRaises(ValueError):
@@ -873,7 +873,7 @@ class Sec08HardeningTests(TestCase):
         )
         restaurant = Restaurant.objects.create(name="Cache Redact", owner=user)
         policy = GeminiCachePolicy(client_factory=lambda: fake_client)
-        prefix = "x" * ((GEMINI_MIN_CACHE_TOKENS + 100) * 4)
+        prefix = "dato " * (GEMINI_MIN_CACHE_TOKENS + 200)
         with self.assertLogs("ai_core.cache", level="ERROR") as cache_logs:
             handle = policy.prepare(
                 model="gemini-3.1-pro-preview",
